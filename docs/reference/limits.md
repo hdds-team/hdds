@@ -142,7 +142,7 @@ Linux only: `transport::shm` is a stub on every other target, where `Require` is
 | **Platforms** | Linux only (POSIX shm_open, futex); a stub elsewhere |
 | **Data Loss** | Possible overrun if reader is slow (lock-free ring buffer) |
 | **Cross-Vendor** | No interop with other vendors' shared-memory transports (RTPS over UDP is used for cross-vendor traffic) |
-| **Security** | CryptoPlugin bypassed on SHM path |
+| **Security** | Payload protection applies: the ring carries the same protected DATA as the UDP leg. The segment is created mode 0600, so only processes of the same user can open it, and such a process can shrink it and crash the reading process (SIGBUS) |
 
 ### When to Use SHM
 

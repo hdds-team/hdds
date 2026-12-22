@@ -13,7 +13,7 @@ This example demonstrates:
 ## Project Setup
 
 HDDS is used as a path dependency on a clone of the repository
-(`git clone https://git.hdds.io/hdds/hdds.git`):
+(`git clone https://github.com/hdds-team/hdds.git`):
 
 ```toml title="Cargo.toml"
 [dependencies]

@@ -231,6 +231,9 @@ fn keyed_abi_preserves_hashes_and_key_payloads_for_every_operation() {
 
 #[test]
 fn keyed_abi_refuses_missing_metadata_wrong_encoding_and_legacy_handles() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let name = CString::new("keys_arguments").unwrap();
         let p = hdds_participant_create_with_transport(
@@ -306,6 +309,9 @@ fn keyed_abi_refuses_missing_metadata_wrong_encoding_and_legacy_handles() {
 #[cfg(feature = "security")]
 #[test]
 fn encrypted_abi_uses_the_protected_digest_for_data_and_lifecycle() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
     let lease = domain();
     let dir = std::env::temp_dir().join(format!(

@@ -2867,7 +2867,7 @@ main() {
 
     # Exit codes are taken modulo 256 by the shell, so `exit $TOTAL_VIOLATIONS`
     # reports SUCCESS at exactly 256, 512, ... violations. The acceptance policy
-    # alone already allows 199 MEDIUM + 49 LOW = 248, so that wrap point is well
+    # alone already allows 240 MEDIUM + 49 LOW = 289, so that wrap point is well
     # within reach. The detailed counts are printed above; the exit status only
     # has to carry pass/fail.
     #   0 = audit passed

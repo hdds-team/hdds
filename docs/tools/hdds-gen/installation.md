@@ -5,7 +5,7 @@ The IDL code generator lives in its own repository,
 **`hddsgen`**:
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen     # installs the `hddsgen` command into ~/.cargo/bin
 hddsgen --version                 # must print hddsgen 2.0.0 or later
 ```

@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-hdds = { version = "1.5.0", path = "../hdds", features = ["security"] }
+hdds = { version = "1.5.1", path = "../hdds", features = ["security"] }
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rocksdb = { version = "0.22", optional = true }

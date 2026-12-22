@@ -15,6 +15,7 @@ use hdds_influx_sink::runner::SinkRunner;
 
 #[derive(Parser, Debug)]
 #[command(name = "hdds-influx-sink", about = "Stream DDS topics into InfluxDB")]
+#[command(version)]
 struct Args {
     /// YAML sink configuration.
     #[arg(long)]

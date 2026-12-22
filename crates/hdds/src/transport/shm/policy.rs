@@ -92,8 +92,10 @@ pub enum ShmPolicy {
     /// cannot cross shared memory is never silently rerouted: every such
     /// case is counted in `global_metrics()` and logged.
     ///
-    /// Shared memory is opt-in (the default is [`ShmPolicy::Disable`]). The
-    /// following mitigations are in place:
+    /// A participant built through `ParticipantBuilder` starts at this policy,
+    /// which proposes shared memory for qualifying pairings;
+    /// `.shm_policy(ShmPolicy::Disable)` turns that off. `ShmPolicy::default()`
+    /// is [`ShmPolicy::Disable`]. The following mitigations are in place:
     ///
     /// * **Silent total loss.** The writer does not treat a push into its
     ///   own ring as delivery. It keeps the UDP leg for any peer that has
@@ -111,13 +113,16 @@ pub enum ShmPolicy {
     ///   so a short or foreign segment is refused rather than turning into a
     ///   SIGBUS in the reader's poller thread.
     ///
-    /// It stays opt-in because those mitigations are not yet considered
-    /// complete: the presence table a writer trusts is itself unauthenticated, so
-    /// forging a claim blackholes a real peer; the size check does not stop a
-    /// SIGBUS because the object can be shrunk AFTER it is mapped; and the
-    /// per-packet push memoisation can credit a peer with a push that happened
-    /// before that peer's cursor was set, which loses a sample. It becomes the
-    /// default only once those cases are closed with tests.
+    /// It is not `ShmPolicy::default()` because one hazard is still open: the
+    /// size check does not stop a SIGBUS, since a process of the same uid can
+    /// shrink the object AFTER it is mapped, and the next touch of a slot
+    /// raises SIGBUS in the reading process (see `super::segment`). Two hazards that were
+    /// open when the enum default went back to `Disable` are closed: a forged
+    /// presence claim decays to the UDP leg instead of blackholing the peer,
+    /// because claims are perishable (see `super::presence`), and a peer is
+    /// credited with a push only when its published start cursor is at or
+    /// before that packet, so the handover cannot lose a sample. It becomes
+    /// `ShmPolicy::default()` once the shrink case is closed with a test.
     Prefer,
 
     /// Intended to force SHM transport and fail if conditions are not met.
@@ -135,8 +140,11 @@ pub enum ShmPolicy {
     /// - Cross-machine deployments
     /// - Not leaking a capability tag to peers when SHM is unwanted
     ///
-    /// This is the default: see [`ShmPolicy::Prefer`] for the guarantees
-    /// that are not yet complete.
+    /// This is `ShmPolicy::default()`. A participant built through
+    /// `ParticipantBuilder` does not start here: it starts at
+    /// [`ShmPolicy::Prefer`] (see that variant for the guarantees that are not
+    /// yet complete), and `.shm_policy(ShmPolicy::Disable)` turns shared memory
+    /// off.
     #[default]
     Disable,
 }
@@ -498,14 +506,12 @@ mod tests {
     }
 
     #[test]
-    fn shm_is_opt_in_while_its_guarantees_are_incomplete() {
-        // The default stays `Disable` because the mitigations for silent
-        // total loss, unauthenticated segments and unvalidated geometry are
-        // incomplete: the presence table the writer trusts is
-        // unauthenticated, the size check does not stop a SIGBUS from a
-        // shrink-after-map, and the push memoisation can lose a sample at the
-        // handover. Change it only together with the tests that close
-        // those, and never on its own.
+    fn the_enum_default_stays_disable_while_a_shrunk_segment_can_crash_a_reader() {
+        // This pins `ShmPolicy::default()` only. A participant built through
+        // `ParticipantBuilder` starts at `Prefer` whatever this says. The enum
+        // default stays `Disable` while a same-uid shrink-after-map can raise
+        // SIGBUS in a reader; change it only together with the test that
+        // closes that, and never on its own.
         assert_eq!(ShmPolicy::default(), ShmPolicy::Disable);
     }
 

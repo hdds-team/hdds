@@ -33,7 +33,7 @@ mkdir -p "$WORK/obj"
 cd "$REPO"
 
 PKGS="rmw rcutils rosidl_runtime_c rosidl_typesupport_interface rosidl_typesupport_introspection_c
-      rcl_interfaces builtin_interfaces rcl_logging_interface rosgraph_msgs std_msgs
+      rcl_interfaces builtin_interfaces rcl_logging_interface std_msgs
       rosidl_runtime_cpp rosidl_typesupport_introspection_cpp rosidl_typesupport_cpp
       rosidl_typesupport_c rosidl_generator_c"
 INC=()
@@ -55,13 +55,12 @@ echo "[probe] cargo build -p rmw-hdds -p hdds-c"
 TARGET=${CARGO_TARGET_DIR:-$REPO/target}/debug
 
 echo "[probe] compiling rmw_hdds"
-CFLAGS=(-g -fPIC -DHDDS_WITH_ROS2 -DHDDS_HAVE_ROSLOG_FAST
-        -I"$REPO/rmw_hdds/include" -I"$REPO/rmw_hdds/include/hdds_cpp" -I"$REPO/crates/hdds-c")
+CFLAGS=(-g -fPIC -DHDDS_WITH_ROS2
+        -I"$REPO/rmw_hdds/include" -I"$REPO/crates/hdds-c")
 for f in "$REPO"/rmw_hdds/src/*.c; do
   gcc -std=gnu11 -Wall -Wextra "${CFLAGS[@]}" "${INC[@]}" -c "$f" -o "$WORK/obj/$(basename "$f").o"
 done
-for f in "$REPO"/rmw_hdds/src/codec_parameter_event.cpp "$REPO"/rmw_hdds/src/codec_log.cpp \
-         "$REPO"/rmw_hdds/src/cpp/bridge.cpp; do
+for f in "$REPO"/rmw_hdds/src/cpp/*.cpp; do
   g++ -std=gnu++17 "${CFLAGS[@]}" "${INC[@]}" -c "$f" -o "$WORK/obj/$(basename "$f").o"
 done
 

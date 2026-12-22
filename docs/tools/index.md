@@ -37,7 +37,7 @@ hddsgen gen rust my_types.idl -o my_types.rs
 
 ```bash
 # IDL code generator (separate repository, installs the `hddsgen` command)
-git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen
+git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen
 
 # Verify installation
 hddsgen --version

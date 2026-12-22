@@ -434,11 +434,11 @@ writer.set_listener(Acks())
 | `on_deadline_missed(status)` | yes | `on_offered_incompatible_qos(policy_id, policy_name)` | yes |
 | `on_incompatible_qos(status)` | yes | `on_liveliness_lost(status)` | yes (MANUAL_BY_* liveliness only) |
 | `on_liveliness_changed(status)` | yes | | |
-| `on_sample_lost(status)` | never called | | |
+| `on_sample_lost(status)` | yes | | |
 
-`on_sample_lost` is accepted but never called: the core does not raise the
-SAMPLE_LOST status. A reader and a writer of the same participant match each
-other and report it like remote endpoints.
+`on_sample_lost` is called when the reader counts samples as lost, with the
+total count and the change since the last report. A reader and a writer of
+the same participant match each other and report it like remote endpoints.
 
 Threading:
 

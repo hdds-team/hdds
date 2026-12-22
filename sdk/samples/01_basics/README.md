@@ -7,19 +7,23 @@ This directory contains basic HDDS samples demonstrating core pub/sub functional
 | Sample | Description |
 |--------|-------------|
 | `hello_world` | Simple pub/sub with a HelloWorld message type |
-| `multi_participant` | Multiple participants in same process (coming soon) |
-| `multi_topic` | Publishing/subscribing to multiple topics (coming soon) |
-| `instance_keys` | Using keyed instances for data management (coming soon) |
+| `multi_participant` | Multiple participants in same process |
+| `multi_topic` | Publishing/subscribing to multiple topics |
+| `instance_keys` | Using keyed instances for data management |
 
 ## Running the Samples
 
 ### Prerequisites
 
-Build HDDS first:
+Build HDDS first. The C and C++ samples need the C library built on its own:
 ```bash
 cd /path/to/hdds
-cargo build --release
+cargo build --release -p hdds-c    # or: make sdk-c
 ```
+
+Do not use a workspace-wide `cargo build --release` for them: it unifies features
+and links the ROS 2 layer into `libhdds_c`, which then fails to load with undefined
+`rosidl_runtime_c__*` symbols. Building `-p hdds-c` relinks it without them.
 
 ### Python
 
@@ -105,29 +109,57 @@ cargo run --bin hello_world -- pub
 
 ## Expected Output
 
+Rust `hello_world` with `HDDS_DOMAIN_ID=42`. Start the subscriber first: the
+publisher waits for it to match before writing.
+
 ### Publisher
 ```
-Creating participant...
-Creating writer...
-Publishing messages...
-  Published: Hello from HDDS! (id=0)
-  Published: Hello from HDDS! (id=1)
+============================================================
+HDDS Hello World Sample
+The fundamental DDS publish-subscribe pattern
+============================================================
+
+Creating DDS Participant...
+  Name: HelloWorld
+  Domain: 42
+  Transport: UdpMulticast
+
+Creating DataWriter...
+Waiting for a subscriber...
+Publishing 10 messages...
+
+  [0] Published: "Hello from HDDS Rust!" (id=0)
+  [1] Published: "Hello from HDDS Rust!" (id=1)
   ...
-  Published: Hello from HDDS! (id=9)
-Done publishing.
+  [9] Published: "Hello from HDDS Rust!" (id=9)
+
+Publisher finished.
+
 Cleanup complete.
 ```
 
 ### Subscriber
 ```
-Creating participant...
-Creating reader...
-Waiting for messages (Ctrl+C to exit)...
-  Received: Hello from HDDS! (id=0)
-  Received: Hello from HDDS! (id=1)
+============================================================
+HDDS Hello World Sample
+The fundamental DDS publish-subscribe pattern
+============================================================
+
+Creating DDS Participant...
+  Name: HelloWorld
+  Domain: 42
+  Transport: UdpMulticast
+
+Creating DataReader...
+Waiting for messages (start publisher with: cargo run --bin hello_world -- pub)
+
+  [0] Received: "Hello from HDDS Rust!" (id=0)
+  [1] Received: "Hello from HDDS Rust!" (id=1)
   ...
-  Received: Hello from HDDS! (id=9)
-Done receiving.
+  [9] Received: "Hello from HDDS Rust!" (id=9)
+
+Subscriber finished. Received 10 messages.
+
 Cleanup complete.
 ```
 

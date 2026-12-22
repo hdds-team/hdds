@@ -204,13 +204,17 @@ fn complete_references(object: &CompleteTypeObject) -> Vec<EquivalenceHash> {
 // getTypes request/reply bytes, without timing or transport dependencies.
 #[test]
 fn native_graph_type_lookup_round_trip_resolves_every_identifier() {
+    // One leased domain for the pair: intra-process matching is BY domain,
+    // so a literal number is shared with every other test that writes it,
+    // and endpoints of unrelated tests can see one another.
+    let domain = crate::test_support::domains::unique_domain();
     let mut producer = Participant::builder("type_lookup_producer")
-        .domain_id(228)
+        .domain_id(domain.id())
         .with_transport(crate::TransportMode::IntraProcess)
         .build()
         .unwrap();
     let mut consumer = Participant::builder("type_lookup_consumer")
-        .domain_id(228)
+        .domain_id(domain.id())
         .with_transport(crate::TransportMode::IntraProcess)
         .build()
         .unwrap();

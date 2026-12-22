@@ -60,8 +60,9 @@ scripts/c-abi/check-c-abi.sh
 
 On its Linux x86-64 reference target, the gate builds the all-feature release
 library and compares the generated header plus exported `hdds_*` symbols against
-`scripts/c-abi/hdds-c-1.4.0-x86_64-linux.manifest`. The manifest records both
-standalone and `HDDS_WITH_ROS2` header modes:
+`scripts/c-abi/hdds-c-1.5.0-x86_64-linux.manifest`. The manifest records the
+standalone header and its `HDDS_WITH_ROS2`, `HDDS_WITH_RPC` (alone and with
+`HDDS_WITH_ROS2`) and `HDDS_WITH_SECURITY` modes:
 
 - C function and callback signatures;
 - public enum names and numeric values;
@@ -74,6 +75,16 @@ and symbols are accepted, provided every declared function is exported. Do not
 regenerate the baseline merely to make a failure green: review the ABI change,
 and replace the baseline only for a deliberate new-major contract or when
 establishing a baseline for another target ABI.
+
+As an exception to the rule above, the baseline moved within the 1.x line. It
+was taken from HDDS 1.4.0 until 1.5.1. HDDS 1.5.0 changed two of its entries
+within the 1.x line, which this policy does not allow in a minor release:
+`HddsOnLivelinessLost` takes a `const HddsLivelinessLostStatus *` before its
+user data, and `hdds_config_set_security` is declared only when
+`HDDS_WITH_SECURITY` is defined, because only a library built with the
+`security` feature exports it. Reverting the callback would break programs
+built against 1.5.0, and the guard fixes a link failure, so both are kept and
+the baseline is the published 1.5.0 surface.
 
 The optional candidate RPC API and its threading/ownership contract are documented
 in [RPC.md](RPC.md). Build the library with `--features rpc` and define

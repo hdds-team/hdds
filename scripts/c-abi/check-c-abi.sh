@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-BASELINE="$ROOT/scripts/c-abi/hdds-c-1.4.0-x86_64-linux.manifest"
+BASELINE="$ROOT/scripts/c-abi/hdds-c-1.5.0-x86_64-linux.manifest"
 HEADER="$ROOT/sdk/c/include/hdds.h"
 LIBRARY=
 BUILD=1

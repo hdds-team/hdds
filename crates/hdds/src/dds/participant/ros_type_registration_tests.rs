@@ -52,12 +52,9 @@ fn support(
     members: &rosidl_typesupport_introspection_c__MessageMembers,
 ) -> rosidl_message_type_support_t {
     rosidl_message_type_support_t {
-        typesupport_identifier: std::ptr::null(),
+        typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
         data: std::ptr::from_ref(members).cast(),
         func: None,
-        get_type_hash_func: None,
-        get_type_description_func: None,
-        get_type_description_sources_func: None,
     }
 }
 
@@ -84,9 +81,9 @@ fn register_graph(
     root.is_array_ = sequence;
     let root_members = members(&root_name, &root);
     let root_ts = support(&root_members);
-    let handle = unsafe { p.register_type_from_type_support(Distro::Humble, &root_ts) }
+    let handle = unsafe { p.register_type_from_type_support(Distro::Humble, &root_ts, None) }
         .expect("ROS registration");
-    let again = unsafe { p.register_type_from_type_support(Distro::Humble, &root_ts) }
+    let again = unsafe { p.register_type_from_type_support(Distro::Humble, &root_ts, None) }
         .expect("cached ROS registration");
     assert!(Arc::ptr_eq(&handle, &again));
     handle

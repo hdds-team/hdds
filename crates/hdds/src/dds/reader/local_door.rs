@@ -220,7 +220,7 @@ impl<T: DDS> LocalDoor<T> {
 
     /// The identity retained for an entry already in a local ring.
     fn entry_instance(&self, entry: &rt::IndexEntry, pool: &rt::SlabPool) -> Option<[u8; 16]> {
-        if T::captures_wire_identity() && !entry.has_guid_prefix() {
+        if (T::captures_wire_identity() || T::key_header_len() > 0) && !entry.has_guid_prefix() {
             return self
                 .bindings
                 .upgrade()

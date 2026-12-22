@@ -5,7 +5,7 @@
 //!
 //! This server exposes a WebSocket endpoint that allows web clients to:
 //! - Subscribe to DDS topics and receive live data
-//! - Publish messages to DDS topics
+//! - Publish messages to DDS topics (refused with `--read-only`)
 //! - Monitor topic activity
 //!
 //! # Usage
@@ -16,6 +16,9 @@
 //!
 //! # Custom port and domain
 //! hdds-ws --port 8080 --domain 42
+//!
+//! # Subscribe-only bridge limited to two topics
+//! hdds-ws --read-only --allow-topic positions --allow-topic scores
 //! ```
 //!
 //! # Protocol
@@ -33,6 +36,7 @@
 //! {"type": "data", "topic": "temperature", "sample": {...}, "seq": 42}
 //! ```
 
+mod access;
 mod bridge;
 mod protocol;
 mod session;
@@ -50,6 +54,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
+use access::AccessPolicy;
 use bridge::DdsBridge;
 use session::ClientSession;
 
@@ -86,11 +91,21 @@ struct Args {
     /// Maximum concurrent WebSocket connections
     #[arg(long, default_value = "100")]
     max_clients: usize,
+
+    /// Refuse every publish; clients can still subscribe
+    #[arg(long)]
+    read_only: bool,
+
+    /// Limit subscribe and publish to this topic name (exact match,
+    /// repeatable); without it every topic is allowed
+    #[arg(long = "allow-topic", value_name = "NAME")]
+    allow_topic: Vec<String>,
 }
 
 /// Shared application state
 pub struct AppState {
     bridge: Arc<DdsBridge>,
+    policy: Arc<AccessPolicy>,
     config: Args,
     client_count: RwLock<usize>,
 }
@@ -99,8 +114,11 @@ impl AppState {
     async fn new(config: Args) -> Result<Self, Box<dyn std::error::Error>> {
         let bridge = DdsBridge::new(config.domain, &config.name, &config.transport).await?;
 
+        let policy = AccessPolicy::new(config.read_only, config.allow_topic.iter().cloned());
+
         Ok(Self {
             bridge: Arc::new(bridge),
+            policy: Arc::new(policy),
             config,
             client_count: RwLock::new(0),
         })
@@ -137,6 +155,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("HDDS WebSocket Bridge v{}", env!("CARGO_PKG_VERSION"));
     info!("Domain ID: {}", args.domain);
+    if args.read_only {
+        info!("Read-only: every publish is refused");
+    }
+    if !args.allow_topic.is_empty() {
+        info!(
+            "Topic allowlist: subscribe and publish limited to {:?}",
+            args.allow_topic
+        );
+    }
 
     let addr = format!("{}:{}", args.bind, args.port);
 
@@ -185,7 +212,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     state.add_client().await;
 
-    let session = ClientSession::new(state.bridge.clone());
+    let session = ClientSession::new(state.bridge.clone(), state.policy.clone());
 
     if let Err(e) = session.run(socket).await {
         error!("Session error: {}", e);

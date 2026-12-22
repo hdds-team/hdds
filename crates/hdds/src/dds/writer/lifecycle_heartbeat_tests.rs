@@ -226,6 +226,7 @@ fn a_lost_lifecycle_change_is_announced_and_repaired(change: Lifecycle, schedule
         repair_transport,
         Arc::new(ReliableMetrics::new()),
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(writer_ctx()),
             endpoint_registry: Some(registry.clone()),
             canonical_encapsulation_kind: 0x0007,
@@ -235,6 +236,7 @@ fn a_lost_lifecycle_change_is_announced_and_repaired(change: Lifecycle, schedule
                     .expect("DEFAULT_FRAGMENT_SIZE fits u16"),
             )),
             discovery_fsm: None,
+            recorded_family: Default::default(),
         },
     );
     let missing: Vec<u64> = holes

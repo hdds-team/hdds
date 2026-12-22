@@ -6,3 +6,5 @@
 
 # The Contributors section credits a contributor under the real spelling of their name.
 docs/changelog.md
+# Third-party licence notices of the MinGW-w64 runtime, reproduced verbatim: their copyright holders keep their real spelling.
+scripts/release/THIRD-PARTY-LICENSES-windows.md

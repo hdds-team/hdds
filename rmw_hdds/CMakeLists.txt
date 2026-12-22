@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rmw_hdds VERSION 1.5.0 LANGUAGES C CXX)
+project(rmw_hdds VERSION 1.5.1 LANGUAGES C CXX)
 
 # Compiler settings
 if(NOT CMAKE_C_STANDARD)
@@ -18,7 +18,6 @@ find_package(rosidl_runtime_c REQUIRED)
 find_package(rosidl_typesupport_interface REQUIRED)
 find_package(rosidl_typesupport_introspection_c REQUIRED)
 find_package(rcl_interfaces REQUIRED)
-find_package(rosgraph_msgs QUIET)
 find_package(rmw_implementation_cmake REQUIRED)
 
 # ==============================================================================
@@ -91,14 +90,13 @@ add_library(${PROJECT_NAME} SHARED
   src/rmw_guard_condition.c
   src/rmw_qos.c
   src/rmw_stubs.c
-  src/codec_parameter_event.cpp
-  src/cpp/bridge.cpp
+  src/names.c
+  src/cpp/cpp_runtime.cpp
 )
 
 target_include_directories(${PROJECT_NAME}
   PRIVATE
     ${PROJECT_SOURCE_DIR}/include
-    ${PROJECT_SOURCE_DIR}/include/hdds_cpp
   SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/../crates/hdds-c
 )
@@ -114,16 +112,6 @@ ament_target_dependencies(${PROJECT_NAME}
   rosidl_typesupport_introspection_c
   rcl_interfaces
 )
-
-# Fast rosout codec. It decodes rcl_interfaces::msg::Log, which is a REQUIRED
-# dependency of this package, so it always builds. It used to be excluded with
-# the comment "temporarily disabled ... header dependency issues": the real
-# reason was that codec_log.cpp included <rosgraph_msgs/msg/log.hpp>, and
-# rosgraph_msgs carries Clock, not Log. rmw_subscription.c still guards its
-# call site with HDDS_HAVE_ROSLOG_FAST.
-target_sources(${PROJECT_NAME} PRIVATE src/codec_log.cpp)
-target_compile_definitions(${PROJECT_NAME} PRIVATE HDDS_HAVE_ROSLOG_FAST)
-message(STATUS "rmw_hdds: fast rosout codec enabled (rcl_interfaces::msg::Log)")
 
 # Build and link the HDDS C shim produced by Cargo
 if(DEFINED ENV{HDDS_PROJECT_ROOT})
@@ -157,18 +145,23 @@ set(HDDS_CARGO_TARGET_DIR ${HDDS_CARGO_TARGET_ROOT}/${HDDS_RUST_PROFILE})
 set(HDDS_RUST_LIB ${HDDS_CARGO_TARGET_DIR}/librmw_hdds.a)
 set(HDDS_C_LIB ${HDDS_CARGO_TARGET_DIR}/libhdds_c.a)
 
+# One Cargo invocation builds both static libraries. Cargo unifies features
+# across the selected packages, so hdds-c is built with the `rmw` feature that
+# rmw-hdds declares, exactly as in a workspace-wide build. Both archives are
+# OUTPUTs, not BYPRODUCTS: make needs a rule for every archive the link step
+# names, and a byproduct has none.
 add_custom_command(
-  OUTPUT ${HDDS_RUST_LIB}
-  BYPRODUCTS ${HDDS_C_LIB}
+  OUTPUT ${HDDS_RUST_LIB} ${HDDS_C_LIB}
   COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${HDDS_CARGO_TARGET_ROOT}
-          cargo build --manifest-path ${HDDS_PROJECT_ROOT}/Cargo.toml -p rmw-hdds
+          cargo build --manifest-path ${HDDS_PROJECT_ROOT}/Cargo.toml
+          -p rmw-hdds -p hdds-c
           ${HDDS_CARGO_FLAGS} ${HDDS_CARGO_NET_FLAGS} ${HDDS_CARGO_FEATURES}
   WORKING_DIRECTORY ${HDDS_PROJECT_ROOT}
-  COMMENT "Building rmw-hdds (${HDDS_RUST_PROFILE}) via Cargo into ${HDDS_CARGO_TARGET_ROOT}"
+  COMMENT "Building rmw-hdds and hdds-c (${HDDS_RUST_PROFILE}) via Cargo into ${HDDS_CARGO_TARGET_ROOT}"
   VERBATIM
 )
 
-add_custom_target(rmw_hdds_rust_build ALL DEPENDS ${HDDS_RUST_LIB})
+add_custom_target(rmw_hdds_rust_build ALL DEPENDS ${HDDS_RUST_LIB} ${HDDS_C_LIB})
 
 add_library(rmw_hdds_rust STATIC IMPORTED GLOBAL)
 set_target_properties(rmw_hdds_rust PROPERTIES IMPORTED_LOCATION ${HDDS_RUST_LIB})
@@ -190,6 +183,8 @@ else()
     -Wl,--whole-archive ${HDDS_RUST_LIB} -Wl,--no-whole-archive)
 endif()
 
+# hdds-c's ROS 2 codec (crates/hdds-c/src/rmw/codec.rs) calls the rcl_interfaces
+# parameter sequence helpers, so the library must link them.
 target_link_libraries(${PROJECT_NAME}
   ${HDDS_RUST_WHOLE_ARCHIVE}
   hdds_c
@@ -227,6 +222,90 @@ ament_export_dependencies(
 if(BUILD_TESTING AND RMW_HDDS_ENABLE_LINT)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+endif()
+
+# Unit tests for the ROS <-> DDS name mapping (no ROS dependency)
+if(BUILD_TESTING)
+  add_executable(test_names test/test_names.c src/names.c)
+  target_include_directories(test_names PRIVATE include)
+  add_test(NAME rmw_hdds_names COMMAND test_names)
+
+  # The real rmw_wait with guard entries shaped as rcl passes them. The test
+  # defines hdds_guard_condition_take_trigger to count the consumes rmw_wait
+  # makes, so it exports its symbols to the library it links.
+  add_executable(test_guard_entry test/test_guard_entry.c)
+  target_include_directories(test_guard_entry
+    PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+    SYSTEM PRIVATE
+      ${PROJECT_SOURCE_DIR}/../crates/hdds-c
+  )
+  target_compile_definitions(test_guard_entry PRIVATE HDDS_WITH_ROS2)
+  set_target_properties(test_guard_entry PROPERTIES ENABLE_EXPORTS ON)
+  ament_target_dependencies(test_guard_entry
+    rmw
+    rcutils
+    rosidl_runtime_c
+    rosidl_typesupport_interface
+    rosidl_typesupport_introspection_c
+  )
+  # The library by file, not by target: the target carries the whole-archive
+  # Rust static library, which must not be linked a second time into the test.
+  target_link_libraries(test_guard_entry
+    $<TARGET_FILE:${PROJECT_NAME}>
+    rcl_interfaces::rcl_interfaces__rosidl_generator_c
+    rosidl_runtime_c::rosidl_runtime_c
+    pthread dl
+  )
+  add_dependencies(test_guard_entry ${PROJECT_NAME})
+  add_test(NAME rmw_hdds_guard_entry COMMAND test_guard_entry)
+  set_tests_properties(rmw_hdds_guard_entry PROPERTIES TIMEOUT 120)
+
+  # A 64 KiB service reply through the rmw ABI to a local client.
+  add_executable(test_service_reply test/test_service_reply.c)
+  target_compile_definitions(test_service_reply PRIVATE HDDS_WITH_ROS2)
+  ament_target_dependencies(test_service_reply
+    rmw
+    rcutils
+    rosidl_runtime_c
+    rosidl_typesupport_interface
+    rosidl_typesupport_introspection_c
+    rcl_interfaces
+  )
+  target_link_libraries(test_service_reply
+    $<TARGET_FILE:${PROJECT_NAME}>
+    rcl_interfaces::rcl_interfaces__rosidl_typesupport_introspection_c
+    rcl_interfaces::rcl_interfaces__rosidl_generator_c
+    rosidl_runtime_c::rosidl_runtime_c
+  )
+  add_dependencies(test_service_reply ${PROJECT_NAME})
+  add_test(NAME rmw_hdds_service_reply COMMAND test_service_reply)
+  set_tests_properties(rmw_hdds_service_reply PROPERTIES TIMEOUT 180)
+
+  # A sample the deserializer reports HDDS_UNSUPPORTED for is dropped, not
+  # returned as the error of the take. The test defines the deserializer entry
+  # point and forwards to the library's, so it exports its symbols.
+  add_executable(test_service_take_unsupported test/test_service_take_unsupported.c)
+  target_compile_definitions(test_service_take_unsupported PRIVATE HDDS_WITH_ROS2)
+  set_target_properties(test_service_take_unsupported PROPERTIES ENABLE_EXPORTS ON)
+  ament_target_dependencies(test_service_take_unsupported
+    rmw
+    rcutils
+    rosidl_runtime_c
+    rosidl_typesupport_interface
+    rosidl_typesupport_introspection_c
+    rcl_interfaces
+  )
+  target_link_libraries(test_service_take_unsupported
+    $<TARGET_FILE:${PROJECT_NAME}>
+    rcl_interfaces::rcl_interfaces__rosidl_typesupport_introspection_c
+    rcl_interfaces::rcl_interfaces__rosidl_generator_c
+    rosidl_runtime_c::rosidl_runtime_c
+    pthread dl
+  )
+  add_dependencies(test_service_take_unsupported ${PROJECT_NAME})
+  add_test(NAME rmw_hdds_service_take_unsupported COMMAND test_service_take_unsupported)
+  set_tests_properties(rmw_hdds_service_take_unsupported PROPERTIES TIMEOUT 120)
 endif()
 
 # Register as RMW implementation

@@ -539,6 +539,62 @@ pub unsafe extern "C" fn hdds_subscriber_create_reader_with_type(
     }
 }
 
+/// Create a keyed C reader from a Subscriber: the subscriber
+/// counterpart of [`hdds_reader_create_keyed`], with the same type-name rule
+/// (`type_name` NULL: the reader adopts its topic's type name).
+///
+/// # Safety
+/// - `subscriber` must be a valid handle from `hdds_subscriber_create`
+/// - `topic_name` must be a valid null-terminated C string
+/// - `type_name` must be NULL or a valid null-terminated C string
+/// - `qos` must be NULL or a valid `hdds_qos_*` handle
+#[no_mangle]
+pub unsafe extern "C" fn hdds_subscriber_create_reader_keyed(
+    subscriber: *mut HddsSubscriber,
+    topic_name: *const c_char,
+    type_name: *const c_char,
+    qos: *const HddsQoS,
+) -> *mut HddsDataReader {
+    if subscriber.is_null() || topic_name.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return ptr::null_mut();
+    };
+    let Ok(requested) = crate::requested_type_name(type_name) else {
+        return ptr::null_mut();
+    };
+    let subscriber_ref = &*subscriber.cast::<Subscriber>();
+    let qos_value = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let Some(participant) = subscriber_ref.participant() else {
+        log::error!("Subscriber has no parent participant");
+        return ptr::null_mut();
+    };
+    match participant
+        .topic::<crate::KeyedBytePayload>(topic_str)
+        .and_then(|t| {
+            let builder = t
+                .reader()
+                .qos(crate::sdk_reader_qos(qos_value))
+                .subscriber(subscriber_ref);
+            match requested {
+                Some(type_str) => builder.with_type_name(type_str),
+                None => builder.adopting_type_name(),
+            }
+            .build()
+        }) {
+        Ok(reader) => crate::keyed_reader_into_handle(reader),
+        Err(e) => {
+            log::error!("Failed to create keyed reader from subscriber: {e:?}");
+            ptr::null_mut()
+        }
+    }
+}
+
 #[cfg(test)]
 mod wait_for_acknowledgments_tests {
     use super::*;
@@ -565,6 +621,9 @@ mod wait_for_acknowledgments_tests {
     /// Sec.2.2.2.4.1.12 over an empty set of readers is vacuously true).
     #[test]
     fn a_c_publisher_with_nothing_to_wait_for_is_ok() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // SAFETY: handles created and destroyed here, in order.
         unsafe {
             assert_eq!(
@@ -616,6 +675,9 @@ mod access_tests {
     /// HDDS_INVALID_STATE (PRECONDITION_NOT_MET), inside: nothing to take.
     #[test]
     fn a_c_take_outside_a_group_bracket_is_invalid_state() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // SAFETY: handles created and destroyed here, in order; the QoS
         // pointer is a live `QoS`, which `HddsQoS` stands for.
         unsafe {
@@ -658,6 +720,9 @@ mod access_tests {
     /// begin is PRECONDITION_NOT_MET.
     #[test]
     fn a_subscriber_access_bracket_from_c() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // SAFETY: handles created and destroyed here, in order.
         unsafe {
             let name = CString::new("c_access_bracket").expect("name");

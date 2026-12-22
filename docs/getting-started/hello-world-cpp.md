@@ -35,7 +35,7 @@ This SDK expects headers from **hddsgen 2.0 or later**. Older versions produce s
 The `hddsgen` crate on crates.io stops at 1.0.12, so install it from source:
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen
 
 hddsgen --version     # must print 2.0.0 or later

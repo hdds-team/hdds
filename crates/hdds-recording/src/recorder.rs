@@ -102,6 +102,13 @@ pub enum RecorderError {
 
     #[error("Already recording")]
     AlreadyRecording,
+
+    #[error(
+        "cannot record to {0}: the recorder writes only the native .hdds format, \
+         not MCAP. Record to a .hdds file, then convert it with the library \
+         function hdds_recording::convert_hdds_to_mcap (feature `mcap`)"
+    )]
+    UnsupportedOutput(String),
 }
 
 /// Recording statistics.
@@ -147,10 +154,17 @@ impl Recorder {
         }
     }
 
-    /// Start recording.
+    /// Start recording. Fails before creating any file when the output
+    /// format is not one the recorder writes.
     pub fn start(&mut self) -> Result<(), RecorderError> {
         if self.writer.is_some() {
             return Err(RecorderError::AlreadyRecording);
+        }
+
+        if self.config.format != OutputFormat::Hdds {
+            return Err(RecorderError::UnsupportedOutput(
+                self.config.output_path.display().to_string(),
+            ));
         }
 
         let metadata = RecordingMetadata {
@@ -447,6 +461,24 @@ mod tests {
 
         let stats = recorder.stop().expect("stop");
         assert_eq!(stats.message_count, 1);
+    }
+
+    #[test]
+    fn test_recorder_refuses_mcap_before_creating_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("capture.mcap");
+
+        let mut recorder = Recorder::new(RecorderConfig::new(&path));
+        let err = recorder
+            .start()
+            .expect_err("an .mcap output must be refused at start");
+
+        assert!(err.to_string().contains("convert_hdds_to_mcap"), "{err}");
+        assert!(!recorder.is_recording());
+        assert!(
+            !path.exists(),
+            "a refused .mcap output must not create a file"
+        );
     }
 
     #[test]

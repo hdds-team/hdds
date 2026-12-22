@@ -174,6 +174,9 @@ unsafe extern "C" fn on_data_plain(data: *const u8, len: usize, user: *mut c_voi
 /// does the `_ex` listener, called instead of `ON_DATA_AVAILABLE`.
 #[test]
 fn a_reader_requesting_xcdr_and_xcdr2_reports_each_samples_representation() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let domain = unique_domain();
     unsafe {
         let c_part = c_participant("c_ex_reader", domain.id());
@@ -407,6 +410,9 @@ unsafe fn decode_b_and_d(
 /// DHEADER), for which it does not.
 #[test]
 fn dynamic_data_of_an_xcdr1_sample_is_decoded_in_xcdr1() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("c_ex_dynamic");
         let topic = CString::new("c_ex_dynamic").unwrap();
@@ -497,6 +503,9 @@ fn dynamic_data_of_an_xcdr1_sample_is_decoded_in_xcdr1() {
 /// FINAL and when not told; an unknown extensibility is refused.
 #[test]
 fn a_publisher_writer_labels_a_body_with_its_types_extensibility() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use crate::pubsub::{
         hdds_publisher_create, hdds_publisher_create_writer_with_extensibility,
         hdds_publisher_create_writer_with_qos, hdds_publisher_destroy,
@@ -594,6 +603,9 @@ unsafe fn first_data_on_the_wire(
 /// constructors that are not told label every body CDR2_LE.
 #[test]
 fn a_c_writer_labels_a_body_with_its_types_extensibility() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // An APPENDABLE XCDR2 body: DHEADER 4, then a long.
     let body = [4u8, 0, 0, 0, 0x2a, 0, 0, 0];
     let cases: [(&str, u32, &[i16], u16); 6] = [

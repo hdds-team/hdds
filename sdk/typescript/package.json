@@ -1,6 +1,6 @@
 {
   "name": "@hdds/client",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "HDDS TypeScript SDK - Native FFI bindings to the HDDS DDS implementation",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

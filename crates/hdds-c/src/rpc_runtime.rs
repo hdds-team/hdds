@@ -167,6 +167,9 @@ mod tests {
 
     #[test]
     fn admission_is_bounded_and_shutdown_wakes_all_callers() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let participant = Participant::builder("rpc_admission")
             .domain_id(0)
             .with_transport(hdds::TransportMode::IntraProcess)

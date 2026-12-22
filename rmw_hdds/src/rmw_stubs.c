@@ -20,6 +20,9 @@
 #include <rosidl_typesupport_introspection_c/service_introspection.h>
 #include <rosidl_runtime_c/message_initialization.h>
 
+#include "typesupport_introspection.h"  // NOLINT(build/include_subdir)
+#include "rmw_hdds/cpp_runtime.h"
+
 #include <rcutils/allocator.h>
 #include <rcutils/logging_macros.h>
 #include <rcutils/logging.h>
@@ -30,6 +33,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <time.h>
 #include <strings.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -37,6 +41,7 @@
 #include <string.h>
 
 #include "rmw_hdds/ffi.h"
+#include "rmw_hdds/names.h"
 #include "rmw_hdds/types.h"
 #include "rmw_hdds/qos.h"
 
@@ -85,6 +90,8 @@ map_hdds_api_error(HddsError err)
       return RMW_RET_INVALID_ARGUMENT;
     case OUT_OF_MEMORY:
       return RMW_RET_BAD_ALLOC;
+    case HDDS_UNSUPPORTED:
+      return RMW_RET_UNSUPPORTED;
     case NOT_FOUND:
     case OPERATION_FAILED:
     default:
@@ -703,31 +710,16 @@ safe_names_and_types_fini(rmw_names_and_types_t * names_and_types)
   }
 }
 
-static const char *
-normalize_topic_name(const char * name)
-{
-  if (name == NULL) {
-    return NULL;
-  }
-  if (name[0] == '/' && name[1] != '\0') {
-    return name + 1;
-  }
-  return name;
-}
-
-static bool
-hdds_topic_matches(const char * left, const char * right)
-{
-  if (left == NULL || right == NULL) {
-    return false;
-  }
-  if (strcmp(left, right) == 0) {
-    return true;
-  }
-  return strcmp(normalize_topic_name(left), normalize_topic_name(right)) == 0;
-}
-
-enum { HDDS_SERVICE_HEADER_LEN = 24 };
+/* Service framing. A request or reply carries its identity in one of
+   two wire families, chosen by the remote readers the writer is matched with:
+   OOB (identity in inline QoS: the reply reader GUID and the request SN) and
+   IB16 (the identity in the first 16 bytes of the body: an instance id and an
+   i64 sequence). The core builds and reads the wire; these helpers map a
+   sample to the rmw_request_id_t the upper layers hold. */
+/* HDDS_SVC_MASK_OOB and HDDS_SVC_MASK_IB16 come from hdds.h. */
+/* A client sequence number of the IB16 family has this bit set, so it can
+   never equal an OOB sequence number (the core keeps those below 2^62). */
+#define HDDS_SVC_CLIENT_SEQ_TAG ((uint64_t)1 << 62)
 
 static void
 encode_i64_le(int64_t value, uint8_t out[8])
@@ -748,84 +740,110 @@ decode_i64_le(const uint8_t in[8])
   return (int64_t)value;
 }
 
-static void
-encode_request_id(const rmw_request_id_t * request_id, uint8_t * out)
+/* The 64-bit pubiid of a request writer: FNV-1a over its 16 GUID bytes. The
+   reply echoes it in the IB16 prefix, so a client takes only its own replies. */
+static uint64_t
+svc_pubiid_of(const uint8_t guid[16])
 {
-  if (request_id == NULL || out == NULL) {
-    return;
+  uint64_t hash = 14695981039346656037ull;
+  for (size_t idx = 0u; idx < 16u; ++idx) {
+    hash ^= (uint64_t)guid[idx];
+    hash *= 1099511628211ull;
   }
-  memcpy(out, request_id->writer_guid, sizeof(request_id->writer_guid));
-  encode_i64_le(request_id->sequence_number, out + sizeof(request_id->writer_guid));
+  return hash;
 }
 
+/* True when all 16 bytes of an identity are zero: no GUID or prefix is set. */
 static bool
-decode_request_id(const uint8_t * data, size_t len, rmw_request_id_t * out)
+svc_identity_is_zero(const uint8_t identity[16])
 {
-  if (data == NULL || out == NULL || len < HDDS_SERVICE_HEADER_LEN) {
-    return false;
-  }
-  memcpy(out->writer_guid, data, sizeof(out->writer_guid));
-  out->sequence_number = decode_i64_le(data + sizeof(out->writer_guid));
-  if (out->sequence_number <= 0) {
-    return false;
-  }
-  bool guid_nonzero = false;
-  for (size_t idx = 0u; idx < sizeof(out->writer_guid); ++idx) {
-    if (out->writer_guid[idx] != 0u) {
-      guid_nonzero = true;
-      break;
+  for (size_t idx = 0u; idx < 16u; ++idx) {
+    if (identity[idx] != 0u) {
+      return false;
     }
-  }
-  if (!guid_nonzero) {
-    return false;
   }
   return true;
 }
 
-static char *
-extract_type_name_from_members(
-  const rosidl_typesupport_introspection_c__MessageMembers * members,
-  rcutils_allocator_t allocator)
+/* Server side: the rmw_request_id_t of a taken request. OOB: the reply reader
+   GUID and the DATA SN. IB16: the 16 prefix bytes, and the sequence number
+   with its sign bit set (the family tag the reply path reads back). False for
+   a sample that is not a request, which is refused and never run. */
+static bool
+svc_request_id_of(
+  uint8_t family,
+  const uint8_t related_guid[16],
+  int64_t related_sn,
+  const uint8_t prefix[16],
+  rmw_request_id_t * out)
 {
-  if (members == NULL || members->message_name_ == NULL) {
-    return NULL;
+  if (family == HDDS_SVC_FAMILY_OOB) {
+    memcpy(out->writer_guid, related_guid, sizeof(out->writer_guid));
+    out->sequence_number = related_sn;
+    return related_sn > 0 && !svc_identity_is_zero(related_guid);
   }
-
-  const char * namespace_str = members->message_namespace_;
-  const char * name_str = members->message_name_;
-  size_t namespace_len = namespace_str != NULL ? strlen(namespace_str) : 0u;
-  size_t name_len = strlen(name_str);
-
-  size_t buffer_len = namespace_len + (namespace_len > 0u ? 1u : 0u) + name_len + 1u;
-  char * buffer = (char *)allocator.allocate(buffer_len, allocator.state);
-  if (buffer == NULL) {
-    return NULL;
-  }
-
-  size_t out_idx = 0u;
-  if (namespace_len > 0u) {
-    for (size_t idx = 0u; idx < namespace_len; ) {
-      if (namespace_str[idx] == '_' &&
-        (idx + 1u) < namespace_len &&
-        namespace_str[idx + 1u] == '_')
-      {
-        buffer[out_idx++] = '/';
-        idx += 2u;
-      } else {
-        buffer[out_idx++] = namespace_str[idx++];
-      }
+  if (family == HDDS_SVC_FAMILY_IB16) {
+    int64_t seq = decode_i64_le(prefix + 8);
+    if (seq < 0 || svc_identity_is_zero(prefix)) {
+      return false;
     }
-
-    if (out_idx == 0u || buffer[out_idx - 1u] != '/') {
-      buffer[out_idx++] = '/';
-    }
+    memcpy(out->writer_guid, prefix, sizeof(out->writer_guid));
+    out->sequence_number = (int64_t)((uint64_t)seq | ((uint64_t)1 << 63));
+    return true;
   }
+  return false;
+}
 
-  memcpy(buffer + out_idx, name_str, name_len);
-  out_idx += name_len;
-  buffer[out_idx] = '\0';
+/* Client side: the rmw_request_id_t of a taken reply, as the client matches it:
+   OOB, the related SN (the request's DATA SN); IB16, the decoded sequence
+   number, untagged, which is the value send_request returned. */
+static bool
+svc_reply_id_of(
+  uint8_t family,
+  const uint8_t related_guid[16],
+  int64_t related_sn,
+  const uint8_t prefix[16],
+  rmw_request_id_t * out)
+{
+  if (family == HDDS_SVC_FAMILY_OOB) {
+    memcpy(out->writer_guid, related_guid, sizeof(out->writer_guid));
+    out->sequence_number = related_sn;
+    return related_sn > 0;
+  }
+  if (family == HDDS_SVC_FAMILY_IB16) {
+    int64_t seq = decode_i64_le(prefix + 8);
+    if (seq <= 0) {
+      return false;
+    }
+    memcpy(out->writer_guid, prefix, sizeof(out->writer_guid));
+    out->sequence_number = seq;
+    return true;
+  }
+  return false;
+}
 
-  return buffer;
+/* Client side: is this reply one of ours? OOB: its identity GUID is our reply
+   reader or our request writer (the Fast DDS rule). IB16: its prefix carries
+   our pubiid. Anything else is another client's reply: it is dropped, and the
+   next sample is taken. */
+static bool
+svc_reply_is_ours(
+  const rmw_hdds_client_impl_t * impl,
+  uint8_t family,
+  const uint8_t related_guid[16],
+  const uint8_t prefix[16])
+{
+  const uint8_t * writer_guid = (const uint8_t *)impl->writer_guid;
+  if (family == HDDS_SVC_FAMILY_OOB) {
+    return memcmp(related_guid, impl->reply_reader_guid, 16u) == 0 ||
+           memcmp(related_guid, writer_guid, 16u) == 0;
+  }
+  if (family == HDDS_SVC_FAMILY_IB16) {
+    uint8_t pubiid[8];
+    encode_i64_le((int64_t)impl->pubiid, pubiid);
+    return memcmp(prefix, pubiid, sizeof(pubiid)) == 0;
+  }
+  return false;
 }
 
 static char *
@@ -880,41 +898,6 @@ service_type_from_message_type(
   return result;
 }
 
-static char *
-create_service_topic(
-  const char * service_name,
-  const char * prefix,
-  rcutils_allocator_t allocator)
-{
-  if (service_name == NULL || prefix == NULL) {
-    return NULL;
-  }
-
-  bool leading_slash = service_name[0] == '/';
-  const char * normalized = leading_slash ? service_name + 1 : service_name;
-  size_t prefix_len = strlen(prefix);
-  size_t name_len = strlen(normalized);
-  size_t total_len = prefix_len + name_len + 2u + (leading_slash ? 1u : 0u);
-
-  char * buffer = (char *)allocator.allocate(total_len, allocator.state);
-  if (buffer == NULL) {
-    return NULL;
-  }
-
-  size_t idx = 0u;
-  if (leading_slash) {
-    buffer[idx++] = '/';
-  }
-  memcpy(buffer + idx, prefix, prefix_len);
-  idx += prefix_len;
-  buffer[idx++] = '/';
-  memcpy(buffer + idx, normalized, name_len);
-  idx += name_len;
-  buffer[idx] = '\0';
-
-  return buffer;
-}
-
 static const rosidl_service_type_support_t *
 get_introspection_service_support(
   const rosidl_service_type_support_t * type_support)
@@ -925,6 +908,15 @@ get_introspection_service_support(
 
   const rosidl_service_type_support_t * handle =
     get_service_typesupport_handle(type_support, rosidl_typesupport_introspection_c__identifier);
+  if (handle == NULL && rcutils_error_is_set()) {
+    rcutils_reset_error();
+  }
+  if (handle == NULL) {
+    handle = get_service_typesupport_handle(type_support, rmw_hdds_introspection_cpp_identifier);
+    if (handle == NULL && rcutils_error_is_set()) {
+      rcutils_reset_error();
+    }
+  }
   return handle;
 }
 
@@ -932,12 +924,8 @@ static const rosidl_typesupport_introspection_c__MessageMembers *
 get_introspection_message_members(
   const rosidl_message_type_support_t * type_support)
 {
-  if (type_support == NULL) {
-    return NULL;
-  }
-
   const rosidl_message_type_support_t * handle =
-    get_message_typesupport_handle(type_support, rosidl_typesupport_introspection_c__identifier);
+    rmw_hdds_introspection_typesupport(type_support);
   if (handle == NULL || handle->data == NULL) {
     return NULL;
   }
@@ -946,7 +934,8 @@ get_introspection_message_members(
 }
 
 static void *
-allocate_message(
+allocate_message_for(
+  const rosidl_message_type_support_t * type_support,
   const rosidl_typesupport_introspection_c__MessageMembers * members,
   rcutils_allocator_t allocator)
 {
@@ -965,13 +954,52 @@ allocate_message(
 
   memset(msg, 0, members->size_of_);
   if (members->init_function != NULL) {
-    members->init_function(msg, ROSIDL_RUNTIME_C_MSG_INIT_ALL);
+    if (rmw_hdds_is_cpp_introspection(rmw_hdds_introspection_typesupport(type_support))) {
+      if (!rmw_hdds_cpp_object_init(
+          (void (*)(void *, int32_t))members->init_function, msg, ROSIDL_RUNTIME_C_MSG_INIT_ALL))
+      {
+        allocator.deallocate(msg, allocator.state);
+        return NULL;
+      }
+    } else {
+      members->init_function(msg, ROSIDL_RUNTIME_C_MSG_INIT_ALL);
+    }
   }
   return msg;
 }
 
+/* Returns a message that a failed deserialize may have half-filled to its
+   initial state: its contents are released, then it is initialised again. */
+static bool
+reset_message_for(
+  const rosidl_message_type_support_t * walker_ts,
+  void * message,
+  const rosidl_typesupport_introspection_c__MessageMembers * members)
+{
+  const bool is_cpp = rmw_hdds_is_cpp_introspection(walker_ts);
+  if (members->fini_function != NULL) {
+    if (is_cpp) {
+      (void)rmw_hdds_cpp_object_fini(members->fini_function, message);
+    } else {
+      members->fini_function(message);
+    }
+  }
+  memset(message, 0, members->size_of_);
+  if (members->init_function != NULL) {
+    if (is_cpp) {
+      return rmw_hdds_cpp_object_init(
+        (void (*)(void *, int32_t))members->init_function,
+        message,
+        ROSIDL_RUNTIME_C_MSG_INIT_ALL);
+    }
+    members->init_function(message, ROSIDL_RUNTIME_C_MSG_INIT_ALL);
+  }
+  return true;
+}
+
 static void
-free_message(
+free_message_for(
+  const rosidl_message_type_support_t * type_support,
   void * message,
   const rosidl_typesupport_introspection_c__MessageMembers * members,
   rcutils_allocator_t allocator)
@@ -981,7 +1009,11 @@ free_message(
   }
 
   if (members != NULL && members->fini_function != NULL) {
-    members->fini_function(message);
+    if (rmw_hdds_is_cpp_introspection(rmw_hdds_introspection_typesupport(type_support))) {
+      (void)rmw_hdds_cpp_object_fini(members->fini_function, message);
+    } else {
+      members->fini_function(message);
+    }
   }
 
   if (!rcutils_allocator_is_valid(&allocator)) {
@@ -990,67 +1022,67 @@ free_message(
   allocator.deallocate(message, allocator.state);
 }
 
+/* Releases a message handle that a service or client created for itself. Every handle a
+ * service or client stores is built by create_message_type_support. */
+static void
+release_message_handle(
+  const rosidl_message_type_support_t * handle,
+  rcutils_allocator_t allocator)
+{
+  if (handle != NULL) {
+    allocator.deallocate((void *)handle, allocator.state);
+  }
+}
+
+/* Handles of a C++ service's messages are built here. Their dispatch answers only for
+ * their own identifier: a lookup for another flavour must not load a library. */
+static const rosidl_message_type_support_t *
+self_only_message_typesupport_handle(
+  const rosidl_message_type_support_t * handle,
+  const char * identifier)
+{
+  if (handle != NULL && identifier != NULL &&
+    strcmp(handle->typesupport_identifier, identifier) == 0)
+  {
+    return handle;
+  }
+  return NULL;
+}
+
+static const char *
+message_identifier_for_service(const char * service_identifier)
+{
+  return rmw_hdds_is_cpp_identifier(service_identifier) ?
+         rmw_hdds_introspection_cpp_identifier :
+         rosidl_typesupport_introspection_c__identifier;
+}
+
 static const rosidl_message_type_support_t *
 create_message_type_support(
   const rosidl_typesupport_introspection_c__MessageMembers * members,
+  const char * identifier,
   rcutils_allocator_t allocator)
 {
-  typedef struct rmw_hdds_message_type_support_ext {
-    const char * typesupport_identifier;
-    const void * data;
-    rosidl_message_typesupport_handle_function func;
-    const void * get_type_hash_func;
-    const void * get_type_description_func;
-    const void * get_type_description_sources_func;
-  } rmw_hdds_message_type_support_ext_t;
-
   if (members == NULL) {
     return NULL;
   }
 
+  // The handle is sized and zeroed for the distribution's own struct, so every hash
+  // accessor it has is NULL: the walker reports no type hash for these handles.
   rosidl_message_type_support_t * handle =
     (rosidl_message_type_support_t *)allocator.allocate(
-      sizeof(rmw_hdds_message_type_support_ext_t),
+      sizeof(rosidl_message_type_support_t),
       allocator.state);
   if (handle == NULL) {
     return NULL;
   }
-  handle->typesupport_identifier = rosidl_typesupport_introspection_c__identifier;
+  memset(handle, 0, sizeof(*handle));
+  handle->typesupport_identifier = identifier;
   handle->data = members;
-  handle->func = get_message_typesupport_handle_function;
-  ((rmw_hdds_message_type_support_ext_t *)handle)->get_type_hash_func = NULL;
-  ((rmw_hdds_message_type_support_ext_t *)handle)->get_type_description_func = NULL;
-  ((rmw_hdds_message_type_support_ext_t *)handle)->get_type_description_sources_func = NULL;
+  handle->func = rmw_hdds_is_cpp_identifier(identifier) ?
+    self_only_message_typesupport_handle :
+    get_message_typesupport_handle_function;
   return handle;
-}
-
-static bool
-service_name_from_topic(
-  const char * topic_name,
-  const char * prefix,
-  const char ** out_name)
-{
-  if (topic_name == NULL || prefix == NULL || out_name == NULL) {
-    return false;
-  }
-
-  size_t prefix_len = strlen(prefix);
-  if (strncmp(topic_name, "/", 1) == 0) {
-    size_t leading = 1u + prefix_len;
-    if (strncmp(topic_name + 1, prefix, prefix_len) == 0 &&
-      topic_name[leading] == '/')
-    {
-      *out_name = topic_name + leading;
-      return true;
-    }
-  }
-
-  if (strncmp(topic_name, prefix, prefix_len) == 0 && topic_name[prefix_len] == '/') {
-    *out_name = topic_name + prefix_len + 1u;
-    return true;
-  }
-
-  return false;
 }
 
 typedef struct
@@ -1225,8 +1257,10 @@ typedef struct
 {
   hdds_service_list_t * list;
   rmw_ret_t status;
-  const char * prefix;
+  unsigned role_mask;
 } hdds_service_collect_ctx_t;
+
+#define HDDS_SERVICE_ROLE_BIT(role) (1u << (unsigned)(role))
 
 static void
 hdds_collect_service_common(
@@ -1239,16 +1273,21 @@ hdds_collect_service_common(
     return;
   }
 
-  const char * service_name = NULL;
-  bool matched = false;
-  if (ctx->prefix != NULL) {
-    matched = service_name_from_topic(topic_name, ctx->prefix, &service_name);
-  } else {
-    matched = service_name_from_topic(topic_name, "rq", &service_name) ||
-      service_name_from_topic(topic_name, "rr", &service_name);
+  rmw_hdds_name_role_t role = RMW_HDDS_NAME_ROLE_TOPIC;
+  rmw_hdds_name_status_t name_status = RMW_HDDS_NAME_OK;
+  char * service_name = rmw_hdds_alloc_ros_name(
+    topic_name, &role,
+    ctx->list->allocator.allocate, ctx->list->allocator.state, &name_status);
+  if (service_name == NULL) {
+    if (name_status == RMW_HDDS_NAME_NO_MEMORY) {
+      ctx->status = RMW_RET_BAD_ALLOC;
+    }
+    return;
   }
-
-  if (!matched || service_name == NULL) {
+  if (role == RMW_HDDS_NAME_ROLE_TOPIC ||
+    (ctx->role_mask & HDDS_SERVICE_ROLE_BIT(role)) == 0u)
+  {
+    ctx->list->allocator.deallocate(service_name, ctx->list->allocator.state);
     return;
   }
 
@@ -1257,6 +1296,7 @@ hdds_collect_service_common(
   if (service_type != NULL) {
     ctx->list->allocator.deallocate(service_type, ctx->list->allocator.state);
   }
+  ctx->list->allocator.deallocate(service_name, ctx->list->allocator.state);
   if (add_status != RMW_RET_OK) {
     ctx->status = add_status;
   }
@@ -1309,7 +1349,7 @@ hdds_endpoint_count_cb(
   if (ctx == NULL) {
     return;
   }
-  if (hdds_topic_matches(topic_name, ctx->topic_name)) {
+  if (topic_name != NULL && ctx->topic_name != NULL && strcmp(topic_name, ctx->topic_name) == 0) {
     ctx->count += 1u;
   }
 }
@@ -1391,7 +1431,7 @@ hdds_endpoint_fill_cb(
     return;
   }
 
-  if (!hdds_topic_matches(topic_name, ctx->topic_name)) {
+  if (topic_name == NULL || ctx->topic_name == NULL || strcmp(topic_name, ctx->topic_name) != 0) {
     return;
   }
 
@@ -1545,7 +1585,7 @@ rmw_borrow_loaned_message(
   }
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  void * msg = allocate_message(members, allocator);
+  void * msg = allocate_message_for(type_support, members, allocator);
   if (msg == NULL) {
     return RMW_RET_BAD_ALLOC;
   }
@@ -1582,7 +1622,7 @@ rmw_return_loaned_message_from_publisher(
   }
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  free_message(loaned_message, members, allocator);
+  free_message_for(impl->type_support, loaned_message, members, allocator);
   return RMW_RET_OK;
 }
 
@@ -1746,15 +1786,17 @@ rmw_get_serialized_message_size(
   RMW_CHECK_ARGUMENT_FOR_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(size, RMW_RET_INVALID_ARGUMENT);
 
+  const rosidl_message_type_support_t * introspection_ts =
+    rmw_hdds_introspection_typesupport(type_support);
   const rosidl_typesupport_introspection_c__MessageMembers * members =
     get_introspection_message_members(type_support);
-  if (members == NULL) {
+  if (introspection_ts == NULL || members == NULL) {
     RMW_SET_ERROR_MSG("introspection type support unavailable");
     return RMW_RET_UNSUPPORTED;
   }
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  void * msg = allocate_message(members, allocator);
+  void * msg = allocate_message_for(type_support, members, allocator);
   if (msg == NULL) {
     RMW_SET_ERROR_MSG("failed to allocate message for size estimation");
     return RMW_RET_BAD_ALLOC;
@@ -1762,13 +1804,13 @@ rmw_get_serialized_message_size(
 
   size_t out_len = 0u;
   HddsError err = hdds_rmw_serialize_ros_message_encapsulated(
-    type_support,
+    introspection_ts,
     msg,
     NULL,
     0u,
     &out_len);
 
-  free_message(msg, members, allocator);
+  free_message_for(type_support, msg, members, allocator);
   *size = out_len;
 
   if (err == OK || err == OUT_OF_MEMORY) {
@@ -2005,6 +2047,11 @@ rmw_subscription_set_content_filter(
     return RMW_RET_OK;
   }
 
+  if (rmw_hdds_is_cpp_introspection(impl->type_support)) {
+    RMW_SET_ERROR_MSG("content filter is not supported for C++ message types");
+    return RMW_RET_UNSUPPORTED;
+  }
+
   const rosidl_typesupport_introspection_c__MessageMembers * members =
     get_introspection_message_members(impl->type_support);
   if (members == NULL) {
@@ -2217,14 +2264,14 @@ rmw_take_loaned_message(
   }
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  void * msg = allocate_message(members, allocator);
+  void * msg = allocate_message_for(impl->type_support, members, allocator);
   if (msg == NULL) {
     return RMW_RET_BAD_ALLOC;
   }
 
   rmw_ret_t ret = rmw_take(subscription, msg, taken, allocation);
   if (ret != RMW_RET_OK || !*taken) {
-    free_message(msg, members, allocator);
+    free_message_for(impl->type_support, msg, members, allocator);
     return ret;
   }
 
@@ -2260,7 +2307,7 @@ rmw_return_loaned_message_from_subscription(
   }
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  free_message(loaned_message, members, allocator);
+  free_message_for(impl->type_support, loaned_message, members, allocator);
   return RMW_RET_OK;
 }
 
@@ -2346,95 +2393,133 @@ rmw_take_request(
     return RMW_RET_UNSUPPORTED;
   }
 
+  /* Permanent conditions are refused before the first take: without an
+     introspection walker, or without the C++ runtime for a C++ type, no sample
+     can ever be deserialized, so the reader is not drained one sample at a time. */
+  const rosidl_message_type_support_t * request_walker_ts =
+    rmw_hdds_introspection_typesupport(impl->request_type_support);
+  const rosidl_typesupport_introspection_c__MessageMembers * request_members =
+    get_introspection_message_members(impl->request_type_support);
+  if (request_walker_ts == NULL || request_members == NULL) {
+    RMW_SET_ERROR_MSG("service request type has no introspection walker");
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (rmw_hdds_is_cpp_introspection(request_walker_ts) && !hdds_rmw_cpp_runtime_available()) {
+    RMW_SET_ERROR_MSG("service request type needs the C++ runtime, which is not available");
+    return RMW_RET_UNSUPPORTED;
+  }
+
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  size_t buffer_capacity = HDDS_SERVICE_HEADER_LEN + 1024u;
+  size_t buffer_capacity = 1024u;
   uint8_t * buffer = (uint8_t *)allocator.allocate(buffer_capacity, allocator.state);
   if (buffer == NULL) {
     RMW_SET_ERROR_MSG("failed to allocate request buffer");
     return RMW_RET_BAD_ALLOC;
   }
 
-  size_t data_len = 0u;
-  while (true) {
-    HddsError take_status = hdds_reader_take(
-      impl->request_reader,
-      buffer,
-      buffer_capacity,
-      &data_len);
+  /* Samples that are not a request with a usable identity are refused: never
+     run, logged, and the next sample is taken. */
+  rmw_request_id_t request_id;
+  bool identified = false;
+  while (!identified) {
+    uint8_t family = 0u;
+    uint8_t related_guid[16];
+    uint8_t prefix[16];
+    int64_t related_sn = 0;
+    size_t body_len = 0u;
+    while (true) {
+      HddsError take_status = hdds_reader_take_svc(
+        impl->request_reader,
+        buffer,
+        buffer_capacity,
+        &body_len,
+        &family,
+        related_guid,
+        &related_sn,
+        prefix);
 
-    if (take_status == OK) {
-      break;
-    }
-    if (take_status == NOT_FOUND) {
-      allocator.deallocate(buffer, allocator.state);
-      *taken = false;
-      return RMW_RET_OK;
-    }
-    if (take_status == OUT_OF_MEMORY) {
-      uint8_t * new_buffer = NULL;
-      if (allocator.reallocate != NULL) {
-        new_buffer = (uint8_t *)allocator.reallocate(
-          buffer,
-          data_len,
-          allocator.state);
-      } else {
-        new_buffer = (uint8_t *)allocator.allocate(data_len, allocator.state);
-        if (new_buffer != NULL) {
-          allocator.deallocate(buffer, allocator.state);
-        }
+      if (take_status == OK) {
+        break;
       }
-      if (new_buffer == NULL) {
+      if (take_status == NOT_FOUND) {
         allocator.deallocate(buffer, allocator.state);
-        RMW_SET_ERROR_MSG("failed to grow request buffer");
-        return RMW_RET_BAD_ALLOC;
+        *taken = false;
+        return RMW_RET_OK;
       }
-      buffer = new_buffer;
-      buffer_capacity = data_len;
+      if (take_status == OUT_OF_MEMORY) {
+        uint8_t * new_buffer = NULL;
+        if (allocator.reallocate != NULL) {
+          new_buffer = (uint8_t *)allocator.reallocate(buffer, body_len, allocator.state);
+        } else {
+          new_buffer = (uint8_t *)allocator.allocate(body_len, allocator.state);
+          if (new_buffer != NULL) {
+            allocator.deallocate(buffer, allocator.state);
+          }
+        }
+        if (new_buffer == NULL) {
+          allocator.deallocate(buffer, allocator.state);
+          RMW_SET_ERROR_MSG("failed to grow request buffer");
+          return RMW_RET_BAD_ALLOC;
+        }
+        buffer = new_buffer;
+        buffer_capacity = body_len;
+        continue;
+      }
+
+      allocator.deallocate(buffer, allocator.state);
+      RMW_SET_ERROR_MSG("failed to take service request");
+      return RMW_RET_ERROR;
+    }
+
+    identified = svc_request_id_of(family, related_guid, related_sn, prefix, &request_id);
+    if (!identified) {
+      RCUTILS_LOG_WARN_NAMED(
+        "rmw_hdds",
+        "refused a service request with no usable identity (family %u)",
+        (unsigned int)family);
       continue;
     }
 
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("failed to take service request");
-    return RMW_RET_ERROR;
-  }
+    HddsError deserialize_status = OK;
+    if (impl->request_use_dynamic_types && impl->request_type_name != NULL &&
+      !rmw_hdds_is_cpp_introspection(impl->request_type_support))
+    {
+      deserialize_status = hdds_rmw_deserialize_dynamic(
+        impl->request_type_name,
+        buffer,
+        body_len,
+        ros_request);
+    } else {
+      deserialize_status = hdds_rmw_deserialize_ros_message(
+        request_walker_ts,
+        buffer,
+        body_len,
+        ros_request);
+    }
 
-  if (data_len < HDDS_SERVICE_HEADER_LEN) {
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("service request missing header");
-    return RMW_RET_ERROR;
-  }
-
-  rmw_request_id_t request_id;
-  if (!decode_request_id(buffer, data_len, &request_id)) {
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("failed to decode request header");
-    return RMW_RET_ERROR;
-  }
-
-  const uint8_t * payload = buffer + HDDS_SERVICE_HEADER_LEN;
-  size_t payload_len = data_len - HDDS_SERVICE_HEADER_LEN;
-
-  HddsError deserialize_status = OK;
-  if (impl->request_use_dynamic_types && impl->request_type_name != NULL) {
-    deserialize_status = hdds_rmw_deserialize_dynamic(
-      impl->request_type_name,
-      payload,
-      payload_len,
-      ros_request);
-  } else {
-    deserialize_status = hdds_rmw_deserialize_ros_message(
-      impl->request_type_support,
-      payload,
-      payload_len,
-      ros_request);
+    /* Any failure here is the payload of this sample: the permanent conditions
+       (no walker, no C++ runtime) were refused before the first take. A walker
+       reports HDDS_UNSUPPORTED for a value beyond its bound as well, which a
+       remote peer can send at will, so it is dropped like any other bad
+       payload and never ends the caller's spin. */
+    if (deserialize_status != OK) {
+      RCUTILS_LOG_WARN_NAMED(
+        "rmw_hdds",
+        "dropped a service request that does not deserialize into its type (status %d)",
+        (int)deserialize_status);
+      /* A failed decode may have filled part of ros_request: return it to its
+         initial state so the next sample is decoded into a clean message. */
+      if (!reset_message_for(request_walker_ts, ros_request, request_members)) {
+        allocator.deallocate(buffer, allocator.state);
+        RMW_SET_ERROR_MSG("failed to reset the request message after a failed deserialize");
+        return RMW_RET_ERROR;
+      }
+      identified = false;
+      continue;
+    }
   }
 
   allocator.deallocate(buffer, allocator.state);
-
-  if (deserialize_status != OK) {
-    RMW_SET_ERROR_MSG("failed to deserialize service request");
-    return map_hdds_api_error(deserialize_status);
-  }
 
   if (request_header != NULL) {
     memset(request_header, 0, sizeof(*request_header));
@@ -2444,6 +2529,7 @@ rmw_take_request(
   *taken = true;
   return RMW_RET_OK;
 }
+
 
 rmw_ret_t
 rmw_take_response(
@@ -2474,95 +2560,128 @@ rmw_take_response(
     return RMW_RET_UNSUPPORTED;
   }
 
+  /* Permanent conditions are refused before the first take, as for requests. */
+  const rosidl_message_type_support_t * response_walker_ts =
+    rmw_hdds_introspection_typesupport(impl->response_type_support);
+  const rosidl_typesupport_introspection_c__MessageMembers * response_members =
+    get_introspection_message_members(impl->response_type_support);
+  if (response_walker_ts == NULL || response_members == NULL) {
+    RMW_SET_ERROR_MSG("client response type has no introspection walker");
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (rmw_hdds_is_cpp_introspection(response_walker_ts) && !hdds_rmw_cpp_runtime_available()) {
+    RMW_SET_ERROR_MSG("client response type needs the C++ runtime, which is not available");
+    return RMW_RET_UNSUPPORTED;
+  }
+
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  size_t buffer_capacity = HDDS_SERVICE_HEADER_LEN + 1024u;
+  size_t buffer_capacity = 1024u;
   uint8_t * buffer = (uint8_t *)allocator.allocate(buffer_capacity, allocator.state);
   if (buffer == NULL) {
     RMW_SET_ERROR_MSG("failed to allocate response buffer");
     return RMW_RET_BAD_ALLOC;
   }
 
-  size_t data_len = 0u;
-  while (true) {
-    HddsError take_status = hdds_reader_take(
-      impl->response_reader,
-      buffer,
-      buffer_capacity,
-      &data_len);
+  /* A reply that is not ours (another client's, or no usable identity) is
+     consumed and the next sample is taken, as the Fast DDS client does. */
+  rmw_request_id_t request_id;
+  bool ours = false;
+  while (!ours) {
+    uint8_t family = 0u;
+    uint8_t related_guid[16];
+    uint8_t prefix[16];
+    int64_t related_sn = 0;
+    size_t body_len = 0u;
+    while (true) {
+      HddsError take_status = hdds_reader_take_svc(
+        impl->response_reader,
+        buffer,
+        buffer_capacity,
+        &body_len,
+        &family,
+        related_guid,
+        &related_sn,
+        prefix);
 
-    if (take_status == OK) {
-      break;
-    }
-    if (take_status == NOT_FOUND) {
-      allocator.deallocate(buffer, allocator.state);
-      *taken = false;
-      return RMW_RET_OK;
-    }
-    if (take_status == OUT_OF_MEMORY) {
-      uint8_t * new_buffer = NULL;
-      if (allocator.reallocate != NULL) {
-        new_buffer = (uint8_t *)allocator.reallocate(
-          buffer,
-          data_len,
-          allocator.state);
-      } else {
-        new_buffer = (uint8_t *)allocator.allocate(data_len, allocator.state);
-        if (new_buffer != NULL) {
-          allocator.deallocate(buffer, allocator.state);
-        }
+      if (take_status == OK) {
+        break;
       }
-      if (new_buffer == NULL) {
+      if (take_status == NOT_FOUND) {
         allocator.deallocate(buffer, allocator.state);
-        RMW_SET_ERROR_MSG("failed to grow response buffer");
-        return RMW_RET_BAD_ALLOC;
+        *taken = false;
+        return RMW_RET_OK;
       }
-      buffer = new_buffer;
-      buffer_capacity = data_len;
+      if (take_status == OUT_OF_MEMORY) {
+        uint8_t * new_buffer = NULL;
+        if (allocator.reallocate != NULL) {
+          new_buffer = (uint8_t *)allocator.reallocate(buffer, body_len, allocator.state);
+        } else {
+          new_buffer = (uint8_t *)allocator.allocate(body_len, allocator.state);
+          if (new_buffer != NULL) {
+            allocator.deallocate(buffer, allocator.state);
+          }
+        }
+        if (new_buffer == NULL) {
+          allocator.deallocate(buffer, allocator.state);
+          RMW_SET_ERROR_MSG("failed to grow response buffer");
+          return RMW_RET_BAD_ALLOC;
+        }
+        buffer = new_buffer;
+        buffer_capacity = body_len;
+        continue;
+      }
+
+      allocator.deallocate(buffer, allocator.state);
+      RMW_SET_ERROR_MSG("failed to take service response");
+      return RMW_RET_ERROR;
+    }
+
+    ours = svc_reply_is_ours(impl, family, related_guid, prefix) &&
+      svc_reply_id_of(family, related_guid, related_sn, prefix, &request_id);
+    if (!ours) {
       continue;
     }
 
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("failed to take service response");
-    return RMW_RET_ERROR;
-  }
+    HddsError deserialize_status = OK;
+    if (impl->response_use_dynamic_types && impl->response_type_name != NULL &&
+      !rmw_hdds_is_cpp_introspection(impl->response_type_support))
+    {
+      deserialize_status = hdds_rmw_deserialize_dynamic(
+        impl->response_type_name,
+        buffer,
+        body_len,
+        ros_response);
+    } else {
+      deserialize_status = hdds_rmw_deserialize_ros_message(
+        response_walker_ts,
+        buffer,
+        body_len,
+        ros_response);
+    }
 
-  if (data_len < HDDS_SERVICE_HEADER_LEN) {
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("service response missing header");
-    return RMW_RET_ERROR;
-  }
-
-  rmw_request_id_t request_id;
-  if (!decode_request_id(buffer, data_len, &request_id)) {
-    allocator.deallocate(buffer, allocator.state);
-    RMW_SET_ERROR_MSG("failed to decode response header");
-    return RMW_RET_ERROR;
-  }
-
-  const uint8_t * payload = buffer + HDDS_SERVICE_HEADER_LEN;
-  size_t payload_len = data_len - HDDS_SERVICE_HEADER_LEN;
-
-  HddsError deserialize_status = OK;
-  if (impl->response_use_dynamic_types && impl->response_type_name != NULL) {
-    deserialize_status = hdds_rmw_deserialize_dynamic(
-      impl->response_type_name,
-      payload,
-      payload_len,
-      ros_response);
-  } else {
-    deserialize_status = hdds_rmw_deserialize_ros_message(
-      impl->response_type_support,
-      payload,
-      payload_len,
-      ros_response);
+    /* Any failure here is the payload of this sample: the permanent conditions
+       (no walker, no C++ runtime) were refused before the first take. A walker
+       reports HDDS_UNSUPPORTED for a value beyond its bound as well, which a
+       remote peer can send at will, so it is dropped like any other bad
+       payload and never ends the caller's spin. */
+    if (deserialize_status != OK) {
+      RCUTILS_LOG_WARN_NAMED(
+        "rmw_hdds",
+        "dropped a service response that does not deserialize into its type (status %d)",
+        (int)deserialize_status);
+      /* A failed decode may have filled part of ros_response: return it to its
+         initial state so the next sample is decoded into a clean message. */
+      if (!reset_message_for(response_walker_ts, ros_response, response_members)) {
+        allocator.deallocate(buffer, allocator.state);
+        RMW_SET_ERROR_MSG("failed to reset the response message after a failed deserialize");
+        return RMW_RET_ERROR;
+      }
+      ours = false;
+      continue;
+    }
   }
 
   allocator.deallocate(buffer, allocator.state);
-
-  if (deserialize_status != OK) {
-    RMW_SET_ERROR_MSG("failed to deserialize service response");
-    return map_hdds_api_error(deserialize_status);
-  }
 
   if (request_header != NULL) {
     memset(request_header, 0, sizeof(*request_header));
@@ -2573,6 +2692,16 @@ rmw_take_response(
   return RMW_RET_OK;
 }
 
+
+/* Contract of rmw_send_request:
+ * - It never waits for discovery. With no matched server it writes the request
+ *   in OOB form and returns RMW_RET_OK with the sequence number of the request.
+ *   Readers of the other family never receive it, and a VOLATILE late joiner
+ *   receives nothing of it.
+ * - Under a user-chosen KEEP_ALL RELIABLE QoS the write may wait for room in a
+ *   co-located RELIABLE reader for up to its max_blocking_time (100 ms by
+ *   default), as every other RMW write may. If that wait times out, the call
+ *   fails with an error. */
 rmw_ret_t
 rmw_send_request(
   const rmw_client_t * client,
@@ -2597,22 +2726,33 @@ rmw_send_request(
     RMW_SET_ERROR_MSG("client request type support unavailable");
     return RMW_RET_UNSUPPORTED;
   }
-
-  rmw_request_id_t request_id;
-  memcpy(request_id.writer_guid, impl->writer_guid, sizeof(request_id.writer_guid));
-  request_id.sequence_number = impl->next_sequence++;
-  if (request_id.sequence_number == 0) {
-    request_id.sequence_number = impl->next_sequence++;
+  const rosidl_message_type_support_t * request_walker_ts =
+    rmw_hdds_introspection_typesupport(impl->request_type_support);
+  if (request_walker_ts == NULL) {
+    RMW_SET_ERROR_MSG("client request type support has no introspection layout");
+    return RMW_RET_UNSUPPORTED;
   }
 
-  if (sequence_id != NULL) {
-    *sequence_id = request_id.sequence_number;
-  }
+  /* One core call reads the matched servers' wire family once, under the lock
+     that guards the matched set, and writes the request in that family; the
+     call reports the family it chose, so no caller reads a mask before writing.
+     With no server matched the OOB form is written. No reader of that family
+     exists yet, so nothing receives it, and the call still returns: the request
+     is not delayed for a match that may never come. The IB16 prefix is built
+     here whatever the family, because the family is only known inside the call;
+     an OOB request ignores it. */
+  uint8_t prefix[16];
+  memset(prefix, 0, sizeof(prefix));
+  /* Client-visible sequence: bit 62 set, then a process-wide counter. */
+  static atomic_uint_least64_t ib16_counter = 1;
+  uint64_t counter = atomic_fetch_add(&ib16_counter, 1u);
+  const int64_t client_seq = (int64_t)(HDDS_SVC_CLIENT_SEQ_TAG | counter);
+  encode_i64_le((int64_t)impl->pubiid, prefix);
+  encode_i64_le(client_seq, prefix + 8);
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   size_t payload_capacity = 1024u;
-  size_t buffer_capacity = HDDS_SERVICE_HEADER_LEN + payload_capacity;
-  uint8_t * buffer = (uint8_t *)allocator.allocate(buffer_capacity, allocator.state);
+  uint8_t * buffer = (uint8_t *)allocator.allocate(payload_capacity, allocator.state);
   if (buffer == NULL) {
     RMW_SET_ERROR_MSG("failed to allocate request buffer");
     return RMW_RET_BAD_ALLOC;
@@ -2621,9 +2761,9 @@ rmw_send_request(
   size_t payload_len = 0u;
   while (true) {
     HddsError serialize_status = hdds_rmw_serialize_ros_message(
-      impl->request_type_support,
+      request_walker_ts,
       ros_request,
-      buffer + HDDS_SERVICE_HEADER_LEN,
+      buffer,
       payload_capacity,
       &payload_len);
 
@@ -2633,15 +2773,11 @@ rmw_send_request(
 
     if (serialize_status == OUT_OF_MEMORY) {
       payload_capacity = payload_len;
-      size_t new_capacity = HDDS_SERVICE_HEADER_LEN + payload_capacity;
       uint8_t * new_buffer = NULL;
       if (allocator.reallocate != NULL) {
-        new_buffer = (uint8_t *)allocator.reallocate(
-          buffer,
-          new_capacity,
-          allocator.state);
+        new_buffer = (uint8_t *)allocator.reallocate(buffer, payload_capacity, allocator.state);
       } else {
-        new_buffer = (uint8_t *)allocator.allocate(new_capacity, allocator.state);
+        new_buffer = (uint8_t *)allocator.allocate(payload_capacity, allocator.state);
         if (new_buffer != NULL) {
           allocator.deallocate(buffer, allocator.state);
         }
@@ -2652,7 +2788,6 @@ rmw_send_request(
         return RMW_RET_BAD_ALLOC;
       }
       buffer = new_buffer;
-      buffer_capacity = new_capacity;
       continue;
     }
 
@@ -2661,23 +2796,38 @@ rmw_send_request(
     return map_hdds_api_error(serialize_status);
   }
 
-  encode_request_id(&request_id, buffer);
-  size_t total_len = HDDS_SERVICE_HEADER_LEN + payload_len;
-
-  HddsError write_status = hdds_writer_write(
+  /* The core writes the request in the family it chose and reports that family
+     with the DATA sequence number: an OOB request is identified by that number,
+     an IB16 request by the sequence its prefix carries. */
+  int64_t data_sn = 0;
+  uint8_t family = 0u;
+  HddsError write_status = hdds_writer_write_svc_request(
     impl->request_writer,
     buffer,
-    total_len);
+    payload_len,
+    impl->reply_reader_guid,
+    prefix,
+    &data_sn,
+    &family);
 
   allocator.deallocate(buffer, allocator.state);
 
   if (write_status != OK) {
+    if (write_status == HDDS_INVALID_STATE) {
+      RMW_SET_ERROR_MSG(
+        "service servers span more than one wire family, or the request writer refuses the request");
+      return RMW_RET_ERROR;
+    }
     RMW_SET_ERROR_MSG("failed to publish service request");
     return map_hdds_api_error(write_status);
   }
 
+  if (sequence_id != NULL) {
+    *sequence_id = (family == HDDS_SVC_FAMILY_IB16) ? client_seq : data_sn;
+  }
   return RMW_RET_OK;
 }
+
 
 rmw_ret_t
 rmw_send_response(
@@ -2705,13 +2855,23 @@ rmw_send_response(
     return RMW_RET_UNSUPPORTED;
   }
 
-  if (request_header->sequence_number <= 0) {
+  const rosidl_message_type_support_t * response_walker_ts =
+    rmw_hdds_introspection_typesupport(impl->response_type_support);
+  if (response_walker_ts == NULL) {
+    RMW_SET_ERROR_MSG("service response type support has no introspection layout");
+    return RMW_RET_UNSUPPORTED;
+  }
+
+  /* The request's family is in the sign of its sequence number: an IB16
+     request has its tag bit set (see svc_request_id_of); an OOB one is a
+     positive DATA SN. Zero is no identity. */
+  if (request_header->sequence_number == 0) {
     RMW_SET_ERROR_MSG("invalid request header sequence number");
     return RMW_RET_INVALID_ARGUMENT;
   }
   bool guid_nonzero = false;
   for (size_t idx = 0u; idx < sizeof(request_header->writer_guid); ++idx) {
-    if (request_header->writer_guid[idx] != 0u) {
+    if (request_header->writer_guid[idx] != 0) {
       guid_nonzero = true;
       break;
     }
@@ -2720,11 +2880,12 @@ rmw_send_response(
     RMW_SET_ERROR_MSG("invalid request header writer_guid");
     return RMW_RET_INVALID_ARGUMENT;
   }
+  const bool ib16 = request_header->sequence_number < 0;
+  const uint8_t * request_identity = (const uint8_t *)request_header->writer_guid;
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   size_t payload_capacity = 1024u;
-  size_t buffer_capacity = HDDS_SERVICE_HEADER_LEN + payload_capacity;
-  uint8_t * buffer = (uint8_t *)allocator.allocate(buffer_capacity, allocator.state);
+  uint8_t * buffer = (uint8_t *)allocator.allocate(payload_capacity, allocator.state);
   if (buffer == NULL) {
     RMW_SET_ERROR_MSG("failed to allocate response buffer");
     return RMW_RET_BAD_ALLOC;
@@ -2733,9 +2894,9 @@ rmw_send_response(
   size_t payload_len = 0u;
   while (true) {
     HddsError serialize_status = hdds_rmw_serialize_ros_message(
-      impl->response_type_support,
+      response_walker_ts,
       ros_response,
-      buffer + HDDS_SERVICE_HEADER_LEN,
+      buffer,
       payload_capacity,
       &payload_len);
 
@@ -2745,15 +2906,11 @@ rmw_send_response(
 
     if (serialize_status == OUT_OF_MEMORY) {
       payload_capacity = payload_len;
-      size_t new_capacity = HDDS_SERVICE_HEADER_LEN + payload_capacity;
       uint8_t * new_buffer = NULL;
       if (allocator.reallocate != NULL) {
-        new_buffer = (uint8_t *)allocator.reallocate(
-          buffer,
-          new_capacity,
-          allocator.state);
+        new_buffer = (uint8_t *)allocator.reallocate(buffer, payload_capacity, allocator.state);
       } else {
-        new_buffer = (uint8_t *)allocator.allocate(new_capacity, allocator.state);
+        new_buffer = (uint8_t *)allocator.allocate(payload_capacity, allocator.state);
         if (new_buffer != NULL) {
           allocator.deallocate(buffer, allocator.state);
         }
@@ -2764,7 +2921,6 @@ rmw_send_response(
         return RMW_RET_BAD_ALLOC;
       }
       buffer = new_buffer;
-      buffer_capacity = new_capacity;
       continue;
     }
 
@@ -2773,13 +2929,33 @@ rmw_send_response(
     return map_hdds_api_error(serialize_status);
   }
 
-  encode_request_id(request_header, buffer);
-  size_t total_len = HDDS_SERVICE_HEADER_LEN + payload_len;
-
-  HddsError write_status = hdds_writer_write(
-    impl->response_writer,
-    buffer,
-    total_len);
+  const uint8_t no_guid[16] = {0};
+  HddsError write_status;
+  if (ib16) {
+    /* The IB16 reply echoes the request's 16 prefix bytes verbatim. */
+    write_status = hdds_writer_write_svc(
+      impl->response_writer,
+      buffer,
+      payload_len,
+      HDDS_SVC_FAMILY_IB16,
+      0u,
+      no_guid,
+      0,
+      request_identity,
+      NULL);
+  } else {
+    /* The OOB reply names the request: its reply reader GUID and its DATA SN. */
+    write_status = hdds_writer_write_svc(
+      impl->response_writer,
+      buffer,
+      payload_len,
+      HDDS_SVC_FAMILY_OOB,
+      0u,
+      request_identity,
+      request_header->sequence_number,
+      no_guid,
+      NULL);
+  }
 
   allocator.deallocate(buffer, allocator.state);
 
@@ -2791,6 +2967,7 @@ rmw_send_response(
   return RMW_RET_OK;
 }
 
+
 rmw_ret_t
 rmw_serialize(
   const void * ros_message,
@@ -2799,11 +2976,17 @@ rmw_serialize(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
+  const rosidl_message_type_support_t * introspection_ts =
+    rmw_hdds_introspection_typesupport(type_support);
+  if (introspection_ts == NULL) {
+    RMW_SET_ERROR_MSG("type support has no introspection layout");
+    return RMW_RET_UNSUPPORTED;
+  }
   RMW_CHECK_ARGUMENT_FOR_NULL(serialized_message, RMW_RET_INVALID_ARGUMENT);
 
   size_t required_len = 0u;
   HddsError hdds_status = hdds_rmw_serialize_ros_message_encapsulated(
-    type_support,
+    introspection_ts,
     ros_message,
     serialized_message->buffer,
     serialized_message->buffer_capacity,
@@ -2842,7 +3025,7 @@ rmw_serialize(
   }
 
   hdds_status = hdds_rmw_serialize_ros_message_encapsulated(
-    type_support,
+    introspection_ts,
     ros_message,
     serialized_message->buffer,
     serialized_message->buffer_capacity,
@@ -2872,8 +3055,14 @@ rmw_deserialize(
     return RMW_RET_INVALID_ARGUMENT;
   }
 
+  const rosidl_message_type_support_t * introspection_ts =
+    rmw_hdds_introspection_typesupport(type_support);
+  if (introspection_ts == NULL) {
+    RMW_SET_ERROR_MSG("type support has no introspection layout");
+    return RMW_RET_UNSUPPORTED;
+  }
   HddsError hdds_status = hdds_rmw_deserialize_ros_message_encapsulated(
-    type_support,
+    introspection_ts,
     serialized_message->buffer,
     serialized_message->buffer_length,
     ros_message);
@@ -2935,8 +3124,22 @@ rmw_create_service(
     }
   }
 
-  char * request_topic = create_service_topic(service_name, "rq", allocator);
-  char * response_topic = create_service_topic(service_name, "rr", allocator);
+  rmw_hdds_name_status_t request_name_status = RMW_HDDS_NAME_OK;
+  rmw_hdds_name_status_t response_name_status = RMW_HDDS_NAME_OK;
+  char * request_topic = rmw_hdds_alloc_dds_name(
+    RMW_HDDS_NAME_ROLE_SERVICE_REQUEST,
+    service_name,
+    effective_qos->avoid_ros_namespace_conventions,
+    allocator.allocate,
+    allocator.state,
+    &request_name_status);
+  char * response_topic = rmw_hdds_alloc_dds_name(
+    RMW_HDDS_NAME_ROLE_SERVICE_REPLY,
+    service_name,
+    effective_qos->avoid_ros_namespace_conventions,
+    allocator.allocate,
+    allocator.state,
+    &response_name_status);
   if (request_topic == NULL || response_topic == NULL) {
     if (request_topic != NULL) {
       allocator.deallocate(request_topic, allocator.state);
@@ -2944,7 +3147,13 @@ rmw_create_service(
     if (response_topic != NULL) {
       allocator.deallocate(response_topic, allocator.state);
     }
-    RMW_SET_ERROR_MSG("failed to build service topics");
+    if (request_name_status == RMW_HDDS_NAME_INVALID ||
+      response_name_status == RMW_HDDS_NAME_INVALID)
+    {
+      RMW_SET_ERROR_MSG("invalid service name: a ROS service name must start with '/'");
+    } else {
+      RMW_SET_ERROR_MSG("failed to allocate DDS service topic names");
+    }
     return NULL;
   }
 
@@ -2954,16 +3163,18 @@ rmw_create_service(
   char * response_type_name = NULL;
 
   if (has_introspection) {
+    const char * message_identifier =
+      message_identifier_for_service(introspection_ts->typesupport_identifier);
     request_ts = create_message_type_support(
-      svc_members->request_members_, allocator);
+      svc_members->request_members_, message_identifier, allocator);
     response_ts = create_message_type_support(
-      svc_members->response_members_, allocator);
+      svc_members->response_members_, message_identifier, allocator);
     if (request_ts == NULL || response_ts == NULL) {
       if (request_ts != NULL) {
-        allocator.deallocate((void *)request_ts, allocator.state);
+        release_message_handle(request_ts, allocator);
       }
       if (response_ts != NULL) {
-        allocator.deallocate((void *)response_ts, allocator.state);
+        release_message_handle(response_ts, allocator);
       }
       allocator.deallocate(request_topic, allocator.state);
       allocator.deallocate(response_topic, allocator.state);
@@ -2972,17 +3183,18 @@ rmw_create_service(
     }
 
     request_type_name =
-      extract_type_name_from_members(svc_members->request_members_, allocator);
+      rmw_hdds_type_name_from_members(svc_members->request_members_, allocator);
     response_type_name =
-      extract_type_name_from_members(svc_members->response_members_, allocator);
+      rmw_hdds_type_name_from_members(svc_members->response_members_, allocator);
 
-    rmw_hdds_error_t bind_req_status = rmw_hdds_context_bind_topic_type(
+    rmw_hdds_error_t bind_req_status = rmw_hdds_context_bind_topic_type_with_hash(
       node_impl->context->native_ctx,
       request_topic,
-      request_ts);
+      request_ts,
+      NULL);
     if (bind_req_status != RMW_HDDS_ERROR_OK) {
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -2995,13 +3207,14 @@ rmw_create_service(
       return NULL;
     }
 
-    rmw_hdds_error_t bind_resp_status = rmw_hdds_context_bind_topic_type(
+    rmw_hdds_error_t bind_resp_status = rmw_hdds_context_bind_topic_type_with_hash(
       node_impl->context->native_ctx,
       response_topic,
-      response_ts);
+      response_ts,
+      NULL);
     if (bind_resp_status != RMW_HDDS_ERROR_OK) {
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3016,24 +3229,32 @@ rmw_create_service(
   }
 
   struct HddsDataReader * request_reader = NULL;
+  /* A service endpoint is never created as a plain endpoint: when its QoS cannot
+     be built, creation fails. */
   struct HddsQoS * service_qos = rmw_hdds_qos_from_profile(effective_qos);
-  rmw_hdds_error_t reader_status;
-  if (service_qos != NULL) {
-    reader_status = rmw_hdds_context_create_reader_with_qos(
-      node_impl->context->native_ctx,
-      request_topic,
-      service_qos,
-      &request_reader);
-  } else {
-    reader_status = rmw_hdds_context_create_reader(
-      node_impl->context->native_ctx,
-      request_topic,
-      &request_reader);
+  if (service_qos == NULL) {
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
+    if (request_type_name != NULL) {
+      allocator.deallocate(request_type_name, allocator.state);
+    }
+    if (response_type_name != NULL) {
+      allocator.deallocate(response_type_name, allocator.state);
+    }
+    allocator.deallocate(request_topic, allocator.state);
+    allocator.deallocate(response_topic, allocator.state);
+    RMW_SET_ERROR_MSG("failed to build the service QoS");
+    return NULL;
   }
+  rmw_hdds_error_t reader_status = rmw_hdds_context_create_service_reader_with_qos(
+    node_impl->context->native_ctx,
+    request_topic,
+    service_qos,
+    &request_reader);
   if (reader_status != RMW_HDDS_ERROR_OK || request_reader == NULL) {
     rmw_hdds_qos_destroy(service_qos);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3053,8 +3274,8 @@ rmw_create_service(
     &request_key);
   if (attach_status != RMW_HDDS_ERROR_OK) {
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3069,24 +3290,16 @@ rmw_create_service(
   (void)request_key;
 
   struct HddsDataWriter * response_writer = NULL;
-  rmw_hdds_error_t writer_status;
-  if (service_qos != NULL) {
-    writer_status = rmw_hdds_context_create_writer_with_qos(
-      node_impl->context->native_ctx,
-      response_topic,
-      service_qos,
-      &response_writer);
-  } else {
-    writer_status = rmw_hdds_context_create_writer(
-      node_impl->context->native_ctx,
-      response_topic,
-      &response_writer);
-  }
+  rmw_hdds_error_t writer_status = rmw_hdds_context_create_service_writer_with_qos(
+    node_impl->context->native_ctx,
+    response_topic,
+    service_qos,
+    &response_writer);
   rmw_hdds_qos_destroy(service_qos);
   if (writer_status != RMW_HDDS_ERROR_OK || response_writer == NULL) {
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3105,19 +3318,20 @@ rmw_create_service(
   if (request_ts != NULL) {
     uint8_t request_gid[RMW_GID_STORAGE_SIZE];
     rmw_hdds_gid_from_ptr(request_gid, request_reader, node_impl->context->native_ctx);
-    rmw_hdds_error_t register_req = rmw_hdds_context_register_subscription_endpoint(
+    rmw_hdds_error_t register_req = rmw_hdds_context_register_subscription_endpoint_with_hash(
       node_impl->context->native_ctx,
       node_impl->name,
       node_impl->namespace_,
       request_topic,
       request_ts,
+      NULL,
       request_gid,
       &endpoint_qos);
     if (register_req != RMW_HDDS_ERROR_OK) {
       rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, response_writer);
       rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3135,12 +3349,13 @@ rmw_create_service(
   if (response_ts != NULL) {
     uint8_t response_gid[RMW_GID_STORAGE_SIZE];
     rmw_hdds_gid_from_ptr(response_gid, response_writer, node_impl->context->native_ctx);
-    rmw_hdds_error_t register_resp = rmw_hdds_context_register_publisher_endpoint(
+    rmw_hdds_error_t register_resp = rmw_hdds_context_register_publisher_endpoint_with_hash(
       node_impl->context->native_ctx,
       node_impl->name,
       node_impl->namespace_,
       response_topic,
       response_ts,
+      NULL,
       response_gid,
       &endpoint_qos);
     if (register_resp != RMW_HDDS_ERROR_OK) {
@@ -3156,8 +3371,8 @@ rmw_create_service(
       }
       rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, response_writer);
       rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3197,8 +3412,8 @@ rmw_create_service(
     }
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, response_writer);
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3240,8 +3455,8 @@ rmw_create_service(
     }
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, response_writer);
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3281,8 +3496,8 @@ rmw_create_service(
     }
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, response_writer);
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, request_reader);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3307,9 +3522,10 @@ rmw_create_service(
   impl->request_reader = request_reader;
   impl->response_writer = response_writer;
   impl->qos_profile = *effective_qos;
-  impl->request_use_dynamic_types =
+  // The dynamic decoder writes the C layout: a C++ message is never decoded through it.
+  impl->request_use_dynamic_types = !rmw_hdds_is_cpp_introspection(request_ts) &&
     request_type_name != NULL && hdds_rmw_has_type_descriptor(request_type_name);
-  impl->response_use_dynamic_types =
+  impl->response_use_dynamic_types = !rmw_hdds_is_cpp_introspection(response_ts) &&
     response_type_name != NULL && hdds_rmw_has_type_descriptor(response_type_name);
   impl->request_registered_in_graph = request_registered;
   impl->response_registered_in_graph = response_registered;
@@ -3377,11 +3593,11 @@ rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
     }
     impl->request_reader = NULL;
     if (impl->request_type_support != NULL) {
-      allocator.deallocate((void *)impl->request_type_support, allocator.state);
+      release_message_handle(impl->request_type_support, allocator);
       impl->request_type_support = NULL;
     }
     if (impl->response_type_support != NULL) {
-      allocator.deallocate((void *)impl->response_type_support, allocator.state);
+      release_message_handle(impl->response_type_support, allocator);
       impl->response_type_support = NULL;
     }
     if (impl->request_type_name != NULL) {
@@ -3465,8 +3681,22 @@ rmw_create_client(
     }
   }
 
-  char * request_topic = create_service_topic(service_name, "rq", allocator);
-  char * response_topic = create_service_topic(service_name, "rr", allocator);
+  rmw_hdds_name_status_t request_name_status = RMW_HDDS_NAME_OK;
+  rmw_hdds_name_status_t response_name_status = RMW_HDDS_NAME_OK;
+  char * request_topic = rmw_hdds_alloc_dds_name(
+    RMW_HDDS_NAME_ROLE_SERVICE_REQUEST,
+    service_name,
+    effective_qos->avoid_ros_namespace_conventions,
+    allocator.allocate,
+    allocator.state,
+    &request_name_status);
+  char * response_topic = rmw_hdds_alloc_dds_name(
+    RMW_HDDS_NAME_ROLE_SERVICE_REPLY,
+    service_name,
+    effective_qos->avoid_ros_namespace_conventions,
+    allocator.allocate,
+    allocator.state,
+    &response_name_status);
   if (request_topic == NULL || response_topic == NULL) {
     if (request_topic != NULL) {
       allocator.deallocate(request_topic, allocator.state);
@@ -3474,7 +3704,13 @@ rmw_create_client(
     if (response_topic != NULL) {
       allocator.deallocate(response_topic, allocator.state);
     }
-    RMW_SET_ERROR_MSG("failed to build service topics");
+    if (request_name_status == RMW_HDDS_NAME_INVALID ||
+      response_name_status == RMW_HDDS_NAME_INVALID)
+    {
+      RMW_SET_ERROR_MSG("invalid service name: a ROS service name must start with '/'");
+    } else {
+      RMW_SET_ERROR_MSG("failed to allocate DDS service topic names");
+    }
     return NULL;
   }
 
@@ -3484,16 +3720,18 @@ rmw_create_client(
   char * response_type_name = NULL;
 
   if (has_introspection) {
+    const char * message_identifier =
+      message_identifier_for_service(introspection_ts->typesupport_identifier);
     request_ts = create_message_type_support(
-      svc_members->request_members_, allocator);
+      svc_members->request_members_, message_identifier, allocator);
     response_ts = create_message_type_support(
-      svc_members->response_members_, allocator);
+      svc_members->response_members_, message_identifier, allocator);
     if (request_ts == NULL || response_ts == NULL) {
       if (request_ts != NULL) {
-        allocator.deallocate((void *)request_ts, allocator.state);
+        release_message_handle(request_ts, allocator);
       }
       if (response_ts != NULL) {
-        allocator.deallocate((void *)response_ts, allocator.state);
+        release_message_handle(response_ts, allocator);
       }
       allocator.deallocate(request_topic, allocator.state);
       allocator.deallocate(response_topic, allocator.state);
@@ -3502,17 +3740,18 @@ rmw_create_client(
     }
 
     request_type_name =
-      extract_type_name_from_members(svc_members->request_members_, allocator);
+      rmw_hdds_type_name_from_members(svc_members->request_members_, allocator);
     response_type_name =
-      extract_type_name_from_members(svc_members->response_members_, allocator);
+      rmw_hdds_type_name_from_members(svc_members->response_members_, allocator);
 
-    rmw_hdds_error_t bind_req_status = rmw_hdds_context_bind_topic_type(
+    rmw_hdds_error_t bind_req_status = rmw_hdds_context_bind_topic_type_with_hash(
       node_impl->context->native_ctx,
       request_topic,
-      request_ts);
+      request_ts,
+      NULL);
     if (bind_req_status != RMW_HDDS_ERROR_OK) {
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3525,13 +3764,14 @@ rmw_create_client(
       return NULL;
     }
 
-    rmw_hdds_error_t bind_resp_status = rmw_hdds_context_bind_topic_type(
+    rmw_hdds_error_t bind_resp_status = rmw_hdds_context_bind_topic_type_with_hash(
       node_impl->context->native_ctx,
       response_topic,
-      response_ts);
+      response_ts,
+      NULL);
     if (bind_resp_status != RMW_HDDS_ERROR_OK) {
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3546,24 +3786,32 @@ rmw_create_client(
   }
 
   struct HddsDataWriter * request_writer = NULL;
+  /* A client endpoint is never created as a plain endpoint: when its QoS cannot
+     be built, creation fails. */
   struct HddsQoS * client_qos = rmw_hdds_qos_from_profile(effective_qos);
-  rmw_hdds_error_t writer_status;
-  if (client_qos != NULL) {
-    writer_status = rmw_hdds_context_create_writer_with_qos(
-      node_impl->context->native_ctx,
-      request_topic,
-      client_qos,
-      &request_writer);
-  } else {
-    writer_status = rmw_hdds_context_create_writer(
-      node_impl->context->native_ctx,
-      request_topic,
-      &request_writer);
+  if (client_qos == NULL) {
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
+    if (request_type_name != NULL) {
+      allocator.deallocate(request_type_name, allocator.state);
+    }
+    if (response_type_name != NULL) {
+      allocator.deallocate(response_type_name, allocator.state);
+    }
+    allocator.deallocate(request_topic, allocator.state);
+    allocator.deallocate(response_topic, allocator.state);
+    RMW_SET_ERROR_MSG("failed to build the client QoS");
+    return NULL;
   }
+  rmw_hdds_error_t writer_status = rmw_hdds_context_create_service_writer_with_qos(
+    node_impl->context->native_ctx,
+    request_topic,
+    client_qos,
+    &request_writer);
   if (writer_status != RMW_HDDS_ERROR_OK || request_writer == NULL) {
     rmw_hdds_qos_destroy(client_qos);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3577,24 +3825,16 @@ rmw_create_client(
   }
 
   struct HddsDataReader * response_reader = NULL;
-  rmw_hdds_error_t reader_status;
-  if (client_qos != NULL) {
-    reader_status = rmw_hdds_context_create_reader_with_qos(
-      node_impl->context->native_ctx,
-      response_topic,
-      client_qos,
-      &response_reader);
-  } else {
-    reader_status = rmw_hdds_context_create_reader(
-      node_impl->context->native_ctx,
-      response_topic,
-      &response_reader);
-  }
+  rmw_hdds_error_t reader_status = rmw_hdds_context_create_service_reader_with_qos(
+    node_impl->context->native_ctx,
+    response_topic,
+    client_qos,
+    &response_reader);
   rmw_hdds_qos_destroy(client_qos);
   if (reader_status != RMW_HDDS_ERROR_OK || response_reader == NULL) {
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3615,8 +3855,8 @@ rmw_create_client(
   if (attach_status != RMW_HDDS_ERROR_OK) {
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3636,19 +3876,20 @@ rmw_create_client(
   if (request_ts != NULL) {
     uint8_t request_gid[RMW_GID_STORAGE_SIZE];
     rmw_hdds_gid_from_ptr(request_gid, request_writer, node_impl->context->native_ctx);
-    rmw_hdds_error_t register_req = rmw_hdds_context_register_publisher_endpoint(
+    rmw_hdds_error_t register_req = rmw_hdds_context_register_publisher_endpoint_with_hash(
       node_impl->context->native_ctx,
       node_impl->name,
       node_impl->namespace_,
       request_topic,
       request_ts,
+      NULL,
       request_gid,
       &endpoint_qos);
     if (register_req != RMW_HDDS_ERROR_OK) {
       rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
       rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3666,12 +3907,13 @@ rmw_create_client(
   if (response_ts != NULL) {
     uint8_t response_gid[RMW_GID_STORAGE_SIZE];
     rmw_hdds_gid_from_ptr(response_gid, response_reader, node_impl->context->native_ctx);
-    rmw_hdds_error_t register_resp = rmw_hdds_context_register_subscription_endpoint(
+    rmw_hdds_error_t register_resp = rmw_hdds_context_register_subscription_endpoint_with_hash(
       node_impl->context->native_ctx,
       node_impl->name,
       node_impl->namespace_,
       response_topic,
       response_ts,
+      NULL,
       response_gid,
       &endpoint_qos);
     if (register_resp != RMW_HDDS_ERROR_OK) {
@@ -3687,8 +3929,8 @@ rmw_create_client(
       }
       rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
       rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-      allocator.deallocate((void *)request_ts, allocator.state);
-      allocator.deallocate((void *)response_ts, allocator.state);
+      release_message_handle(request_ts, allocator);
+      release_message_handle(response_ts, allocator);
       if (request_type_name != NULL) {
         allocator.deallocate(request_type_name, allocator.state);
       }
@@ -3728,8 +3970,8 @@ rmw_create_client(
     }
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3771,8 +4013,8 @@ rmw_create_client(
     }
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3812,8 +4054,8 @@ rmw_create_client(
     }
     rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, response_reader);
     rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, request_writer);
-    allocator.deallocate((void *)request_ts, allocator.state);
-    allocator.deallocate((void *)response_ts, allocator.state);
+    release_message_handle(request_ts, allocator);
+    release_message_handle(response_ts, allocator);
     if (request_type_name != NULL) {
       allocator.deallocate(request_type_name, allocator.state);
     }
@@ -3838,26 +4080,29 @@ rmw_create_client(
   impl->request_writer = request_writer;
   impl->response_reader = response_reader;
   impl->qos_profile = *effective_qos;
-  impl->request_use_dynamic_types =
+  // The dynamic decoder writes the C layout: a C++ message is never decoded through it.
+  impl->request_use_dynamic_types = !rmw_hdds_is_cpp_introspection(request_ts) &&
     request_type_name != NULL && hdds_rmw_has_type_descriptor(request_type_name);
-  impl->response_use_dynamic_types =
+  impl->response_use_dynamic_types = !rmw_hdds_is_cpp_introspection(response_ts) &&
     response_type_name != NULL && hdds_rmw_has_type_descriptor(response_type_name);
   impl->request_registered_in_graph = request_registered;
   impl->response_registered_in_graph = response_registered;
   impl->response_callback = NULL;
   impl->response_user_data = NULL;
-  impl->next_sequence = 1;
-  memset(impl->writer_guid, 0, sizeof(impl->writer_guid));
-  {
-    static atomic_uint_least64_t guid_counter = 1;
-    uint64_t upper = atomic_fetch_add(&guid_counter, 1u);
-    uint64_t lower = (uint64_t)(uintptr_t)impl;
-    memcpy(impl->writer_guid, &upper, sizeof(upper));
-    memcpy(impl->writer_guid + sizeof(upper), &lower, sizeof(lower));
-  }
-
   client->implementation_identifier = rmw_get_implementation_identifier();
   client->data = impl;
+
+  /* The real identities of the endpoints: the request writer's GUID (its
+     pubiid is hashed from it) and the reply reader's, which an OOB request
+     names. Both come from the core, which assigns them. */
+  if (hdds_writer_guid(request_writer, (uint8_t *)impl->writer_guid) != OK ||
+    hdds_reader_guid(response_reader, impl->reply_reader_guid) != OK)
+  {
+    RMW_SET_ERROR_MSG("service endpoints have no GUID (no participant)");
+    (void)rmw_destroy_client((rmw_node_t *)node, client);
+    return NULL;
+  }
+  impl->pubiid = svc_pubiid_of((const uint8_t *)impl->writer_guid);
   client->service_name = impl->service_name;
 
   return client;
@@ -3917,11 +4162,11 @@ rmw_destroy_client(rmw_node_t * node, rmw_client_t * client)
     }
     impl->request_writer = NULL;
     if (impl->request_type_support != NULL) {
-      allocator.deallocate((void *)impl->request_type_support, allocator.state);
+      release_message_handle(impl->request_type_support, allocator);
       impl->request_type_support = NULL;
     }
     if (impl->response_type_support != NULL) {
-      allocator.deallocate((void *)impl->response_type_support, allocator.state);
+      release_message_handle(impl->response_type_support, allocator);
       impl->response_type_support = NULL;
     }
     if (impl->request_type_name != NULL) {
@@ -4015,7 +4260,16 @@ rmw_service_server_is_available(
     return map_hdds_error(err);
   }
 
-  *is_available = (req_ctx.count > 0u) && (resp_ctx.count > 0u);
+  /* A request can be framed only for a server set of exactly one wire family:
+     none matched yet, or two families, means no server is available. */
+  uint8_t request_mask = 0u;
+  if (hdds_writer_svc_family_mask(impl->request_writer, &request_mask) != OK) {
+    RMW_SET_ERROR_MSG("failed to read the service family of the request writer");
+    return RMW_RET_ERROR;
+  }
+  const bool one_family =
+    request_mask == HDDS_SVC_MASK_OOB || request_mask == HDDS_SVC_MASK_IB16;
+  *is_available = (req_ctx.count > 0u) && (resp_ctx.count > 0u) && one_family;
   return RMW_RET_OK;
 }
 
@@ -4173,7 +4427,7 @@ rmw_get_client_names_and_types_by_node(
   hdds_service_collect_ctx_t ctx = {
     .list = &list,
     .status = RMW_RET_OK,
-    .prefix = "rq",
+    .role_mask = HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REQUEST),
   };
 
   rmw_hdds_error_t list_status = rmw_hdds_context_for_each_publisher_endpoint(
@@ -4195,7 +4449,7 @@ rmw_get_client_names_and_types_by_node(
     return map_hdds_error(list_status);
   }
 
-  ctx.prefix = "rr";
+  ctx.role_mask = HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REPLY);
   list_status = rmw_hdds_context_for_each_subscription_endpoint(
     node_impl->context->native_ctx,
     node_name,
@@ -4266,7 +4520,8 @@ rmw_get_service_names_and_types(
   hdds_service_collect_ctx_t ctx = {
     .list = &list,
     .status = RMW_RET_OK,
-    .prefix = NULL,
+    .role_mask = HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REQUEST) |
+      HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REPLY),
   };
 
   rmw_hdds_error_t list_status = rmw_hdds_context_for_each_topic(
@@ -4335,7 +4590,7 @@ rmw_get_service_names_and_types_by_node(
   hdds_service_collect_ctx_t ctx = {
     .list = &list,
     .status = RMW_RET_OK,
-    .prefix = "rq",
+    .role_mask = HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REQUEST),
   };
 
   rmw_hdds_error_t list_status = rmw_hdds_context_for_each_subscription_endpoint(
@@ -4357,7 +4612,7 @@ rmw_get_service_names_and_types_by_node(
     return map_hdds_error(list_status);
   }
 
-  ctx.prefix = "rr";
+  ctx.role_mask = HDDS_SERVICE_ROLE_BIT(RMW_HDDS_NAME_ROLE_SERVICE_REPLY);
   list_status = rmw_hdds_context_for_each_publisher_endpoint(
     node_impl->context->native_ctx,
     node_name,
@@ -4389,15 +4644,47 @@ rmw_get_service_names_and_types_by_node(
   return init_status;
 }
 
-rmw_ret_t
-rmw_get_publishers_info_by_topic(
+// Maps a ROS topic name to the DDS name that graph queries compare against.
+// With no_mangle set the name is already a DDS name and *owned stays NULL; the
+// caller then uses the name it was given. Otherwise *owned holds an
+// allocator-owned string the caller releases.
+static rmw_ret_t
+hdds_query_dds_name(
+  const char * topic_name,
+  bool no_mangle,
+  const rcutils_allocator_t * allocator,
+  char ** owned)
+{
+  *owned = NULL;
+  if (no_mangle) {
+    return RMW_RET_OK;
+  }
+  rmw_hdds_name_status_t name_status = RMW_HDDS_NAME_OK;
+  *owned = rmw_hdds_alloc_dds_name(
+    RMW_HDDS_NAME_ROLE_TOPIC,
+    topic_name,
+    false,
+    allocator->allocate,
+    allocator->state,
+    &name_status);
+  if (*owned == NULL) {
+    if (name_status == RMW_HDDS_NAME_INVALID) {
+      RMW_SET_ERROR_MSG("invalid topic name: a ROS topic name must start with '/'");
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    RMW_SET_ERROR_MSG("failed to allocate DDS topic name");
+    return RMW_RET_BAD_ALLOC;
+  }
+  return RMW_RET_OK;
+}
+
+static rmw_ret_t
+hdds_publishers_info_by_dds_topic(
   const rmw_node_t * node,
   rcutils_allocator_t * allocator,
   const char * topic_name,
-  bool no_mangle,
   rmw_topic_endpoint_info_array_t * publishers_info)
 {
-  RCUTILS_UNUSED(no_mangle);
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(publishers_info, RMW_RET_INVALID_ARGUMENT);
@@ -4517,14 +4804,44 @@ rmw_get_publishers_info_by_topic(
 }
 
 rmw_ret_t
-rmw_get_subscriptions_info_by_topic(
+rmw_get_publishers_info_by_topic(
   const rmw_node_t * node,
   rcutils_allocator_t * allocator,
   const char * topic_name,
   bool no_mangle,
+  rmw_topic_endpoint_info_array_t * publishers_info)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(publishers_info, RMW_RET_INVALID_ARGUMENT);
+
+  rcutils_allocator_t name_allocator =
+    allocator != NULL ? *allocator : rcutils_get_default_allocator();
+  if (!rcutils_allocator_is_valid(&name_allocator)) {
+    RMW_SET_ERROR_MSG("allocator is invalid");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+
+  char * dds_name = NULL;
+  rmw_ret_t name_ret = hdds_query_dds_name(topic_name, no_mangle, &name_allocator, &dds_name);
+  if (name_ret != RMW_RET_OK) {
+    return name_ret;
+  }
+  rmw_ret_t ret = hdds_publishers_info_by_dds_topic(
+    node, allocator, dds_name != NULL ? dds_name : topic_name, publishers_info);
+  if (dds_name != NULL) {
+    name_allocator.deallocate(dds_name, name_allocator.state);
+  }
+  return ret;
+}
+
+static rmw_ret_t
+hdds_subscriptions_info_by_dds_topic(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * topic_name,
   rmw_topic_endpoint_info_array_t * subscriptions_info)
 {
-  RCUTILS_UNUSED(no_mangle);
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(allocator, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, RMW_RET_INVALID_ARGUMENT);
@@ -4645,6 +4962,39 @@ rmw_get_subscriptions_info_by_topic(
 }
 
 rmw_ret_t
+rmw_get_subscriptions_info_by_topic(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * topic_name,
+  bool no_mangle,
+  rmw_topic_endpoint_info_array_t * subscriptions_info)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(allocator, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscriptions_info, RMW_RET_INVALID_ARGUMENT);
+
+  rcutils_allocator_t name_allocator =
+    allocator != NULL ? *allocator : rcutils_get_default_allocator();
+  if (!rcutils_allocator_is_valid(&name_allocator)) {
+    RMW_SET_ERROR_MSG("allocator is invalid");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+
+  char * dds_name = NULL;
+  rmw_ret_t name_ret = hdds_query_dds_name(topic_name, no_mangle, &name_allocator, &dds_name);
+  if (name_ret != RMW_RET_OK) {
+    return name_ret;
+  }
+  rmw_ret_t ret = hdds_subscriptions_info_by_dds_topic(
+    node, allocator, dds_name != NULL ? dds_name : topic_name, subscriptions_info);
+  if (dds_name != NULL) {
+    name_allocator.deallocate(dds_name, name_allocator.state);
+  }
+  return ret;
+}
+
+rmw_ret_t
 rmw_count_publishers(
   const rmw_node_t * node,
   const char * topic_name,
@@ -4665,8 +5015,15 @@ rmw_count_publishers(
     return RMW_RET_ERROR;
   }
 
+  rcutils_allocator_t name_allocator = select_node_allocator(node_impl);
+  char * dds_name = NULL;
+  rmw_ret_t name_ret = hdds_query_dds_name(topic_name, false, &name_allocator, &dds_name);
+  if (name_ret != RMW_RET_OK) {
+    return name_ret;
+  }
+
   hdds_graph_count_ctx_t ctx = {
-    .topic_name = topic_name,
+    .topic_name = dds_name,
     .count = 0u,
     .matched = false,
     .count_publishers = true,
@@ -4677,6 +5034,7 @@ rmw_count_publishers(
     hdds_graph_count_cb,
     &ctx,
     NULL);
+  name_allocator.deallocate(dds_name, name_allocator.state);
   if (err != RMW_HDDS_ERROR_OK) {
     return map_hdds_error(err);
   }
@@ -4706,8 +5064,15 @@ rmw_count_subscribers(
     return RMW_RET_ERROR;
   }
 
+  rcutils_allocator_t name_allocator = select_node_allocator(node_impl);
+  char * dds_name = NULL;
+  rmw_ret_t name_ret = hdds_query_dds_name(topic_name, false, &name_allocator, &dds_name);
+  if (name_ret != RMW_RET_OK) {
+    return name_ret;
+  }
+
   hdds_graph_count_ctx_t ctx = {
-    .topic_name = topic_name,
+    .topic_name = dds_name,
     .count = 0u,
     .matched = false,
     .count_publishers = false,
@@ -4718,6 +5083,7 @@ rmw_count_subscribers(
     hdds_graph_count_cb,
     &ctx,
     NULL);
+  name_allocator.deallocate(dds_name, name_allocator.state);
   if (err != RMW_HDDS_ERROR_OK) {
     return map_hdds_error(err);
   }
@@ -5344,28 +5710,31 @@ rmw_count_clients(
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
   }
 
-  /* Service graph discovery: count request-topic subscribers (one per client) */
   const rmw_hdds_node_impl_t * node_impl = (const rmw_hdds_node_impl_t *)node->data;
   if (node_impl == NULL || node_impl->context == NULL || node_impl->context->native_ctx == NULL) {
     RMW_SET_ERROR_MSG("invalid node implementation");
     return RMW_RET_ERROR;
   }
 
-  /* Build the ROS service request topic: <service_name>/rq */
-  const size_t sn_len = strlen(service_name);
-  char rq_topic[512];
-  if (sn_len + 4 >= sizeof(rq_topic)) {
-    RMW_SET_ERROR_MSG("service name too long");
-    return RMW_RET_ERROR;
+  /* A client reads the reply topic: the clients of a service are the readers on
+   * rr/<service>Reply, one per client. */
+  char reply_topic[512];
+  rmw_hdds_name_status_t name_status = rmw_hdds_dds_name_from_ros(
+    RMW_HDDS_NAME_ROLE_SERVICE_REPLY, service_name, false,
+    reply_topic, sizeof(reply_topic), NULL);
+  if (name_status != RMW_HDDS_NAME_OK) {
+    RMW_SET_ERROR_MSG(
+      name_status == RMW_HDDS_NAME_INVALID ?
+      "service name must start with '/'" : "service name too long");
+    return name_status == RMW_HDDS_NAME_INVALID ?
+      RMW_RET_INVALID_ARGUMENT : RMW_RET_ERROR;
   }
-  memcpy(rq_topic, service_name, sn_len);
-  memcpy(rq_topic + sn_len, "/rq", 4);
 
   hdds_graph_count_ctx_t ctx = {
-    .topic_name = rq_topic,
+    .topic_name = reply_topic,
     .count = 0u,
     .matched = false,
-    .count_publishers = false, /* clients are subscribers on the request topic */
+    .count_publishers = false, /* readers */
   };
 
   rmw_hdds_error_t err = rmw_hdds_context_for_each_topic(
@@ -5396,28 +5765,31 @@ rmw_count_services(
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
   }
 
-  /* Service graph discovery: count request-topic publishers (one per server) */
   const rmw_hdds_node_impl_t * node_impl = (const rmw_hdds_node_impl_t *)node->data;
   if (node_impl == NULL || node_impl->context == NULL || node_impl->context->native_ctx == NULL) {
     RMW_SET_ERROR_MSG("invalid node implementation");
     return RMW_RET_ERROR;
   }
 
-  /* Build the ROS service request topic: <service_name>/rq */
-  const size_t sn_len = strlen(service_name);
-  char rq_topic[512];
-  if (sn_len + 4 >= sizeof(rq_topic)) {
-    RMW_SET_ERROR_MSG("service name too long");
-    return RMW_RET_ERROR;
+  /* A server writes the reply topic: the servers of a service are the writers on
+   * rr/<service>Reply, one per server. */
+  char reply_topic[512];
+  rmw_hdds_name_status_t name_status = rmw_hdds_dds_name_from_ros(
+    RMW_HDDS_NAME_ROLE_SERVICE_REPLY, service_name, false,
+    reply_topic, sizeof(reply_topic), NULL);
+  if (name_status != RMW_HDDS_NAME_OK) {
+    RMW_SET_ERROR_MSG(
+      name_status == RMW_HDDS_NAME_INVALID ?
+      "service name must start with '/'" : "service name too long");
+    return name_status == RMW_HDDS_NAME_INVALID ?
+      RMW_RET_INVALID_ARGUMENT : RMW_RET_ERROR;
   }
-  memcpy(rq_topic, service_name, sn_len);
-  memcpy(rq_topic + sn_len, "/rq", 4);
 
   hdds_graph_count_ctx_t ctx = {
-    .topic_name = rq_topic,
+    .topic_name = reply_topic,
     .count = 0u,
     .matched = false,
-    .count_publishers = true, /* servers are publishers on the request topic */
+    .count_publishers = true, /* writers */
   };
 
   rmw_hdds_error_t err = rmw_hdds_context_for_each_topic(

@@ -846,6 +846,7 @@ fn nack_handler(
         transport.clone(),
         Arc::new(ReliableMetrics::new()),
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(ctx),
             endpoint_registry,
             canonical_encapsulation_kind: ctx.encapsulation_kind,
@@ -855,6 +856,7 @@ fn nack_handler(
                     .expect("DEFAULT_FRAGMENT_SIZE fits the u16 fragmentSize field"),
             )),
             discovery_fsm,
+            recorded_family: Default::default(),
         },
     );
     (handler, transport)

@@ -37,6 +37,7 @@ enum ServiceMode {
 
 #[derive(Parser, Debug)]
 #[command(name = "hdds-persistence")]
+#[command(version)]
 #[command(about = "HDDS Persistence Service - TRANSIENT/PERSISTENT durability", long_about = None)]
 struct Args {
     /// Database path (SQLite file)

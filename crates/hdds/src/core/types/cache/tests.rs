@@ -13,21 +13,11 @@ use crate::xtypes::{
 };
 use std::convert::TryFrom;
 use std::os::raw::c_void;
-use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::thread;
-
-static HASH_PTR: AtomicPtr<rosidl_type_hash_t> = AtomicPtr::new(ptr::null_mut());
-
-unsafe extern "C" fn stub_get_hash(
-    _: *const rosidl_message_type_support_t,
-) -> *const rosidl_type_hash_t {
-    let ptr = HASH_PTR.load(Ordering::SeqCst);
-    let const_ptr: *const rosidl_type_hash_t = ptr;
-    const_ptr
-}
 
 struct TypeSupportFixture {
     hash: Box<rosidl_type_hash_t>,
@@ -50,11 +40,6 @@ impl TypeSupportFixture {
             _descriptor: descriptor,
             type_support,
         }
-    }
-
-    fn register_hash(&self) {
-        let ptr = NonNull::from(self.hash.as_ref()).as_ptr();
-        HASH_PTR.store(ptr, Ordering::SeqCst);
     }
 
     fn type_support_ptr(&self) -> *const rosidl_message_type_support_t {
@@ -134,16 +119,7 @@ impl TypeSupportFixture {
             typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
             data,
             func: None,
-            get_type_hash_func: Some(stub_get_hash),
-            get_type_description_func: None,
-            get_type_description_sources_func: None,
         }
-    }
-}
-
-impl Drop for TypeSupportFixture {
-    fn drop(&mut self) {
-        HASH_PTR.store(ptr::null_mut(), Ordering::SeqCst);
     }
 }
 
@@ -311,14 +287,17 @@ fn builds_from_type_support() {
         *byte = idx_u8;
     }
 
-    fixture.register_hash();
-
     let cache = TypeCache::new(4);
     // SAFETY: The type support pointer references data owned by `fixture` for the
     // duration of this call, matching the expectations of `get_or_build_from_type_support`.
+    // The hash is handed in explicitly, as the C side does; the handle is not read for it.
     let handle = unsafe {
         cache
-            .get_or_build_from_type_support(Distro::Humble, fixture.type_support_ptr())
+            .get_or_build_from_type_support(
+                Distro::Humble,
+                fixture.type_support_ptr(),
+                Some(fixture.hash.as_ref()),
+            )
             .expect("build from type support")
     };
 

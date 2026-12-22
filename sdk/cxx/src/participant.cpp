@@ -253,6 +253,37 @@ std::unique_ptr<DataReader> Participant::create_reader_raw_decoding_xcdr1(
     return std::unique_ptr<DataReader>(new DataReader(topic_name, r));
 }
 
+std::unique_ptr<DataReader> Participant::create_keyed_reader_raw(
+    const std::string& topic_name,
+    const QoS* qos,
+    const char* type_name) {
+    if (!handle_) {
+        throw Error("Participant has been destroyed");
+    }
+    HddsDataReader* r = hdds_reader_create_keyed(
+        handle_, topic_name.c_str(), type_name, qos ? qos->c_handle() : nullptr);
+    if (!r) {
+        throw Error("Failed to create keyed reader for topic: " + topic_name);
+    }
+    return std::unique_ptr<DataReader>(new DataReader(topic_name, r));
+}
+
+std::unique_ptr<DataReader> Participant::create_keyed_reader_raw_decoding_xcdr1(
+    const std::string& topic_name,
+    const QoS* qos,
+    const char* type_name) {
+    if (!handle_) {
+        throw Error("Participant has been destroyed");
+    }
+    HddsQoS* h = detail::qos_requesting_xcdr1(qos);
+    HddsDataReader* r = hdds_reader_create_keyed(handle_, topic_name.c_str(), type_name, h);
+    hdds_qos_destroy(h);
+    if (!r) {
+        throw Error("Failed to create keyed reader for topic: " + topic_name);
+    }
+    return std::unique_ptr<DataReader>(new DataReader(topic_name, r));
+}
+
 std::string Participant::get_name() const {
     if (!handle_) {
         throw Error("Participant has been destroyed");

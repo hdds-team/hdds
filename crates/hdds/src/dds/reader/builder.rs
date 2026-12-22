@@ -33,9 +33,47 @@ use crate::xtypes::CompleteTypeObject;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+/// Decode bytes the reader already holds in storage. A type that keeps its
+/// wire key there (`key_header_len() > 0`) wrote the header itself, so it is
+/// decoded as stored; a raw type is decoded after the nil capture, as before.
+fn decode_stored<T: DDS>(bytes: &[u8], version: crate::dds::CdrVersion) -> crate::dds::Result<T> {
+    if T::key_header_len() > 0 {
+        T::decode(bytes, version)
+    } else {
+        T::decode(&T::capture_wire_data(bytes, None), version)
+    }
+}
+
+/// The key of a keyed sample that carries no PID_KEY_HASH, computed from its
+/// body. Arguments: the sample's encapsulation identifier (`None`
+/// when the sample carries no header), the XCDR version the router chose, and
+/// the body. `Err` refuses the sample: it is counted and never filed under a
+/// guessed or nil instance. The extractor must be pure and must not block.
+pub type KeyExtractor = Arc<
+    dyn Fn(Option<u16>, crate::dds::CdrVersion, &[u8]) -> std::result::Result<[u8; 16], String>
+        + Send
+        + Sync,
+>;
+
+/// the instance of a key-only payload (the serialized key of a
+/// dispose or unregister DATA with K=1, encapsulation header included). `Err`
+/// refuses the change: it names no instance, is counted and is acknowledged.
+pub type KeyOnlyExtractor =
+    Arc<dyn Fn(&[u8]) -> std::result::Result<[u8; 16], String> + Send + Sync>;
+
 pub struct ReaderBuilder<T: DDS> {
     pub(super) topic: String,
     pub(super) qos: QoS,
+    /// A ROS 2 service endpoint (`service_endpoint`): its matches are service
+    /// pairings, and it reads service frames.
+    pub(super) service: bool,
+    /// the key extractor of a keyed reader created from a type
+    /// description. `None`: no extraction, samples without PID_KEY_HASH keep
+    /// their nil instance.
+    pub(super) key_extractor: Option<KeyExtractor>,
+    /// the key-only extractor of the same reader. `None`: a dispose
+    /// without PID_KEY_HASH names no instance, as before.
+    pub(super) key_only_extractor: Option<KeyOnlyExtractor>,
     pub(super) registry: Option<Arc<TopicRegistry>>,
     pub(super) transport: Option<Arc<UdpTransport>>,
     pub(super) participant_guard: Option<Arc<GuardCondition>>,
@@ -87,6 +125,7 @@ impl<T: DDS> ReaderBuilder<T> {
         Self {
             topic,
             qos: QoS::best_effort(),
+            service: false,
             registry: None,
             transport: None,
             participant_guard: None,
@@ -94,6 +133,8 @@ impl<T: DDS> ReaderBuilder<T> {
             domain_state: None,
             type_name_override: None,
             type_object_override: None,
+            key_extractor: None,
+            key_only_extractor: None,
             adopt_type_name: false,
             type_name_only: false,
             shm_policy: None,
@@ -148,6 +189,16 @@ impl<T: DDS> ReaderBuilder<T> {
 
     pub(crate) fn with_participant(mut self, participant: Arc<crate::Participant>) -> Self {
         self.participant = Some(participant);
+        self
+    }
+
+    /// Mark this reader as a ROS 2 service endpoint (request or reply). A
+    /// writer whose samples it receives is framed by its service family. Used
+    /// by the ROS 2 layer; not part of the DDS API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn service_endpoint(mut self) -> Self {
+        self.service = true;
         self
     }
 
@@ -214,7 +265,28 @@ impl<T: DDS> ReaderBuilder<T> {
         self
     }
 
-    pub(crate) fn with_type_object_override(mut self, type_object: CompleteTypeObject) -> Self {
+    /// Attach the key extractor of a keyed reader. A sample of a
+    /// keyed type that carries no PID_KEY_HASH takes its key from the
+    /// extractor; a refusal rejects the sample (counted), never a nil key.
+    /// Without an extractor the reader is unchanged.
+    pub fn with_key_extractor(mut self, extractor: KeyExtractor) -> Self {
+        self.key_extractor = Some(extractor);
+        self
+    }
+
+    /// the instance a dispose or unregister names from its serialized
+    /// key, when it carries no PID_KEY_HASH. Set with `with_key_extractor` by a
+    /// keyed reader created from a type description; without it the reader is
+    /// unchanged.
+    pub fn with_key_only_extractor(mut self, extractor: KeyOnlyExtractor) -> Self {
+        self.key_only_extractor = Some(extractor);
+        self
+    }
+
+    /// Supply the complete TypeObject of the endpoint's type (used by the ROS 2
+    /// layer to announce it). Not part of the DDS API.
+    #[doc(hidden)]
+    pub fn with_type_object_override(mut self, type_object: CompleteTypeObject) -> Self {
         self.type_object_override = Some(type_object);
         self
     }
@@ -280,6 +352,24 @@ impl<T: DDS> ReaderBuilder<T> {
     }
 
     pub fn build(mut self) -> Result<DataReader<T>> {
+        if self.service {
+            if let Some(reason) = crate::dds::service_frame::unsupported_service_qos(&self.qos) {
+                return Err(Error::InvalidQos(reason.into()));
+            }
+            // A service endpoint stays on UDP, so a policy that requires
+            // shared memory could never be met.
+            if ShmPolicy::resolve(
+                self.shm_policy,
+                self.participant.as_ref().map(|p| p.shm_policy()),
+            ) == crate::transport::shm::ShmPolicy::Require
+            {
+                return Err(Error::Config(
+                    "a service endpoint does not use shared memory: ShmPolicy::Require \
+                     cannot be met"
+                        .into(),
+                ));
+            }
+        }
         // DATA_REPRESENTATION a reader of a type that cannot decode XCDR
         // requests, resolved before anything reads the QoS
         // (DDS-XTypes v1.3 Sec.7.6.3.1.1). `Err` when the reader explicitly
@@ -329,6 +419,20 @@ impl<T: DDS> ReaderBuilder<T> {
             // `Participant::register_served_type`.
             #[cfg(feature = "xtypes-structural-assignability")]
             participant.register_served_type::<T>();
+            // A keyed type (`T::has_key()`) announces WITH_KEY. A TypeObject the
+            // caller supplies must then describe a keyed type too: a keyless one
+            // would announce two contradicting topic kinds.
+            if T::has_key() {
+                if let Some(type_object) = self.type_object_override.as_ref() {
+                    if !crate::dds::participant::type_object_has_key(type_object) {
+                        return Err(Error::InvalidState(format!(
+                            "reader of topic '{}': a keyed type cannot take a keyless TypeObject \
+                             (it would announce WITH_KEY for a type with no key)",
+                            self.topic
+                        )));
+                    }
+                }
+            }
             // The name announced in SEDP and the one the intra-process
             // match key is built from are settled here, once.
             let settled = participant.settle_type(
@@ -384,6 +488,8 @@ impl<T: DDS> ReaderBuilder<T> {
         let ReaderBuilder {
             topic,
             qos,
+            key_extractor,
+            key_only_extractor,
             registry,
             transport,
             participant_guard,
@@ -485,7 +591,7 @@ impl<T: DDS> ReaderBuilder<T> {
             let extract = field_extractor.clone();
             let dropped = Arc::clone(&dropped);
             let predicate = move |bytes: &[u8], version: crate::dds::CdrVersion| -> bool {
-                let sample = match T::decode(&T::capture_wire_data(bytes, None), version) {
+                let sample = match decode_stored::<T>(bytes, version) {
                     Ok(sample) => sample,
                     Err(e) => {
                         log::debug!(
@@ -624,7 +730,7 @@ impl<T: DDS> ReaderBuilder<T> {
             by_source_timestamp: qos.destination_order.uses_source_timestamp(),
             key_of: (exclusive || deadlines.is_some()).then(|| {
                 Arc::new(|bytes: &[u8], version: crate::dds::CdrVersion| {
-                    T::decode(&T::capture_wire_data(bytes, None), version)
+                    decode_stored::<T>(bytes, version)
                         .ok()
                         .map(|sample| sample.compute_key())
                 }) as super::runtime::KeyOf
@@ -679,7 +785,7 @@ impl<T: DDS> ReaderBuilder<T> {
                         if notify_only && deadline_watch.is_none() {
                             return;
                         }
-                        if let Ok(sample) = T::decode(&T::capture_wire_data(bytes, None), version) {
+                        if let Ok(sample) = decode_stored::<T>(bytes, version) {
                             if !T::captures_wire_identity() {
                                 if let Some(watch) = deadline_watch.as_ref().and_then(std::sync::Weak::upgrade) {
                                     watch.on_sample(super::InstanceHandle::new(sample.compute_key()));
@@ -757,6 +863,7 @@ impl<T: DDS> ReaderBuilder<T> {
             )
         };
         let local_hold = door(std::sync::Weak::new()).hold();
+        let service_endpoint = self.service;
         let bindings = Arc::new_cyclic(|bindings| {
             let door: Arc<dyn rt::ReaderDoor> = Arc::new(door(bindings.clone()));
             ReaderBindings::new(
@@ -771,8 +878,9 @@ impl<T: DDS> ReaderBuilder<T> {
                 Some(door),
                 Arc::clone(&room_wait),
                 local_hold,
-                T::captures_wire_identity(),
+                T::captures_wire_identity() || T::key_header_len() > 0,
                 subscriber_barrier.clone(),
+                service_endpoint,
             )
         });
         // A local coherent set that found an access bracket open waits for
@@ -1041,6 +1149,9 @@ impl<T: DDS> ReaderBuilder<T> {
             #[cfg(feature = "security")]
             participant.as_ref().and_then(|p| p.security()),
         );
+        reader_subscriber.service_reader = self.service;
+        reader_subscriber.key_extractor = key_extractor;
+        reader_subscriber.key_only_extractor = key_only_extractor;
         reader_subscriber.time_based_filter = qos.time_based_filter;
         reader_subscriber.dropped = Arc::clone(&dropped);
         // A parked TIME_BASED_FILTER sample is announced at its window's end
@@ -1426,6 +1537,7 @@ impl<T: DDS> ReaderBuilder<T> {
                         Arc::clone(&lifespan_nanos),
                         ShmPolicy::resolve(self.shm_policy, Some(p.shm_policy())),
                         liveliness_hook,
+                        self.service,
                     );
                     // The reader's GUID, for the CryptoTokens addressed to
                     // it or by it (DDS Security v1.1 Sec.7.4.4.6.2-3).

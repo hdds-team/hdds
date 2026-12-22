@@ -31,7 +31,7 @@ The HDDS repository ships further runnable code:
 ### From the Repository
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 
 # Run a Rust example of the hdds crate
@@ -47,7 +47,7 @@ the sample set (for example `sdk/samples/01_basics/rust`). `hddsgen` comes from
 the separate `hdds_gen` repository:
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen
+git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen
 ```
 
 ### In Your Own Package

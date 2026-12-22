@@ -19,7 +19,7 @@ const PONG_TOPIC: &str = "hdds_latency_pong";
 /// DDS latency benchmark tool
 #[derive(Parser, Debug)]
 #[command(name = "hdds-latency-probe")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "Measure DDS round-trip latency")]
 struct Args {
     #[command(subcommand)]
@@ -198,6 +198,8 @@ fn run_ping(
             if let Ok(samples) = reader.try_take_raw() {
                 for sample in samples {
                     if sample.payload.len() >= 8 {
+                        // @audit-ok: the `payload.len() >= 8` guard above makes
+                        // this slice exactly 8 bytes, so try_into cannot fail.
                         let recv_seq = u64::from_le_bytes(sample.payload[0..8].try_into().unwrap());
                         if recv_seq == seq {
                             let rtt = send_time.elapsed();
@@ -353,7 +355,11 @@ fn calculate_stats(latencies: &[f64], lost: u64) -> Stats {
     }
 
     let mut sorted = latencies.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // A partial comparison has no answer for a NaN, and a NaN latency is
+    // exactly what a broken clock or a dropped sample can produce; the previous
+    // sort panicked on one. `total_cmp` orders every f64, NaN included, so the
+    // percentiles below cannot panic.
+    sorted.sort_by(|a, b| a.total_cmp(b));
 
     let n = sorted.len();
     let min = sorted[0];

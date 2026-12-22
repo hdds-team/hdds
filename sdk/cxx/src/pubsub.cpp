@@ -193,6 +193,34 @@ std::unique_ptr<DataReader> Subscriber::create_reader_raw(
     return std::unique_ptr<DataReader>(new DataReader(topic_name, h));
 }
 
+std::unique_ptr<DataReader> Subscriber::create_keyed_reader_raw(
+    const std::string& topic_name, const QoS* qos, const char* type_name) {
+    if (!handle_) {
+        throw Error("Subscriber has been destroyed");
+    }
+    HddsDataReader* r = hdds_subscriber_create_reader_keyed(
+        handle_, topic_name.c_str(), type_name, qos ? qos->c_handle() : nullptr);
+    if (!r) {
+        throw Error("Failed to create keyed reader from subscriber for topic: " + topic_name);
+    }
+    return std::unique_ptr<DataReader>(new DataReader(topic_name, r));
+}
+
+std::unique_ptr<DataReader> Subscriber::create_keyed_reader_raw_decoding_xcdr1(
+    const std::string& topic_name, const QoS* qos, const char* type_name) {
+    if (!handle_) {
+        throw Error("Subscriber has been destroyed");
+    }
+    HddsQoS* h = detail::qos_requesting_xcdr1(qos);
+    HddsDataReader* r = hdds_subscriber_create_reader_keyed(
+        handle_, topic_name.c_str(), type_name, h);
+    hdds_qos_destroy(h);
+    if (!r) {
+        throw Error("Failed to create keyed reader from subscriber for topic: " + topic_name);
+    }
+    return std::unique_ptr<DataReader>(new DataReader(topic_name, r));
+}
+
 std::unique_ptr<DataReader> Subscriber::create_reader_raw_decoding_xcdr1(
     const std::string& topic_name, const QoS* qos, const char* type_name) {
     if (!handle_) {

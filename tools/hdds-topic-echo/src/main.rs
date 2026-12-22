@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Echo DDS topic messages in real-time
 #[derive(Parser, Debug)]
 #[command(name = "hdds-topic-echo")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "Echo DDS topic messages (like rostopic echo)")]
 struct Args {
     /// Topic name to subscribe to
@@ -326,6 +326,8 @@ fn print_payload_decoded(payload: &[u8]) {
     }
 
     if data.len() == 8 {
+        // @audit-ok: the `data.len() == 8` guard above makes both slices
+        // exactly 8 bytes, so neither try_into can fail.
         let ival = i64::from_le_bytes(data[0..8].try_into().unwrap());
         let fval = f64::from_le_bytes(data[0..8].try_into().unwrap());
         println!("  {}: {} | f64: {:.6}", "i64".cyan(), ival, fval);
@@ -426,6 +428,10 @@ fn base64_encode(data: &[u8]) -> String {
 
 fn is_tty() -> bool {
     #[cfg(unix)]
+    // SAFETY: isatty takes a file descriptor by value and returns an int. It
+    // dereferences nothing, allocates nothing and has no precondition beyond
+    // the descriptor being an int, which STDOUT_FILENO is by definition. It is
+    // async-signal-safe and cannot invalidate any Rust invariant.
     unsafe {
         libc::isatty(libc::STDOUT_FILENO) != 0
     }

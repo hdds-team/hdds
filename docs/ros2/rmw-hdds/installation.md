@@ -4,24 +4,26 @@ Guide to building the HDDS ROS2 middleware layer (rmw_hdds) from source.
 
 `rmw_hdds` is not distributed as a binary or apt package. It is an
 `ament_cmake` package that lives in the HDDS source tree (`rmw_hdds/`) and is
-built with colcon. The CMake build runs Cargo itself to build the Rust
-libraries it links (`rmw-hdds` and `hdds-c`), so no separate Cargo step is
-needed.
+built with colcon. The CMake build runs one `cargo build -p rmw-hdds -p hdds-c`
+itself to build the Rust libraries it links, so no separate Cargo step is
+needed. A build with these commands succeeded on stock Humble and Jazzy
+desktop images with Rust installed through rustup.
 
 ## Prerequisites
 
 ### ROS2 Distribution
 
-`rmw_hdds` is built and exercised for ROS2 Humble, Iron and Jazzy by the
-per-distro gate described in [tools/docker-ros2](../../../tools/docker-ros2/README.md).
+`rmw_hdds` is built and tested for ROS2 Humble and Jazzy by the per-distro
+gate described in [tools/docker-ros2](../../../tools/docker-ros2/README.md).
+Iron is not tested: no run has been recorded for it.
 
 ### Build Tools
 
 | Component | Requirement |
 |-----------|-------------|
-| ROS 2 | A Humble, Iron or Jazzy installation (sourced) |
-| Rust | A recent stable Rust toolchain, with `cargo` on the `PATH`; 1.90 builds this release, 1.85 does not |
-| CMake | 3.16 or newer (the Humble and Iron images ship 3.22) |
+| ROS 2 | A Humble or Jazzy installation (sourced); Iron is not tested |
+| Rust | A recent stable Rust toolchain, with `cargo` on the `PATH`. The build was tested with Rust 1.92.0 and 1.100.1; see the [compatibility page](../../compatibility.md) for older toolchains |
+| CMake | 3.16 or newer (the Humble image ships 3.22) |
 | colcon | `colcon-common-extensions` |
 | Compiler | A C11 and C++ compiler |
 
@@ -29,7 +31,7 @@ per-distro gate described in [tools/docker-ros2](../../../tools/docker-ros2/READ
 
 ```bash
 # Get the HDDS source tree
-git clone https://git.hdds.io/hdds/hdds.git ~/hdds
+git clone https://github.com/hdds-team/hdds.git ~/hdds
 
 # Create a workspace; the package is picked up from the source tree
 mkdir -p ~/ros2_ws && cd ~/ros2_ws
@@ -88,10 +90,14 @@ ros2 run demo_nodes_cpp listener
 ### Check the Graph
 
 ```bash
-ros2 node list
 ros2 topic list
 ros2 topic info /chatter
 ```
+
+`ros2 node list` does not list a node that runs in another container, or on
+another middleware (`rmw_fastrtps_cpp` or `rmw_cyclonedds_cpp`) in the tests:
+`rmw_get_node_names` reports local nodes only. Use `ros2 topic list` and
+`ros2 topic info` to check that two nodes found each other.
 
 ## Build Options
 

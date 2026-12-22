@@ -146,7 +146,8 @@ impl TypeRegistry for HashMapTypeRegistry {
 /// }
 /// ```
 pub fn type_descriptor_from_xtypes(type_object: &CompleteTypeObject) -> Arc<TypeDescriptor> {
-    convert_type_object(type_object, None::<&HashMapTypeRegistry>)
+    let mut exact = true;
+    convert_type_object(type_object, None::<&HashMapTypeRegistry>, &mut exact)
 }
 
 /// Convert a [`CompleteTypeObject`] to a dynamic [`TypeDescriptor`],
@@ -178,7 +179,32 @@ pub fn type_descriptor_from_xtypes_with_registry<R: TypeRegistry>(
     type_object: &CompleteTypeObject,
     registry: Option<&R>,
 ) -> Arc<TypeDescriptor> {
-    convert_type_object(type_object, registry)
+    let mut exact = true;
+    convert_type_object(type_object, registry, &mut exact)
+}
+
+/// Convert a [`CompleteTypeObject`] only when the result actually describes
+/// the wire, and return `None` when it would not.
+///
+/// Use this, not [`type_descriptor_from_xtypes`] or
+/// [`type_descriptor_from_xtypes_with_registry`], whenever the descriptor is
+/// about to DECODE samples from a type announced by a remote peer. Those two
+/// are lossy by construction: for a layout they cannot describe they
+/// substitute a live one-byte stand-in, which consumes a byte and shifts
+/// every member after it, so a consumer is handed numbers that look measured
+/// and are not. Honest opaque bytes are a better answer than that.
+///
+/// `None` means at least one of: a member announced by hash that the registry
+/// could not resolve, a cyclic type, a map, a bitset, an annotation, a
+/// collection whose dimensions have no exact decoder, a bitmask flag outside
+/// its holder, or a primitive kind with no exact representation here.
+pub fn type_descriptor_from_xtypes_checked<R: TypeRegistry>(
+    type_object: &CompleteTypeObject,
+    registry: Option<&R>,
+) -> Option<Arc<TypeDescriptor>> {
+    let mut exact = true;
+    let descriptor = convert_type_object(type_object, registry, &mut exact);
+    exact.then_some(descriptor)
 }
 
 // ---------------------------------------------------------------------------
@@ -190,30 +216,28 @@ pub fn type_descriptor_from_xtypes_with_registry<R: TypeRegistry>(
 fn convert_type_object<R: TypeRegistry>(
     type_object: &CompleteTypeObject,
     registry: Option<&R>,
+    exact: &mut bool,
 ) -> Arc<TypeDescriptor> {
     match type_object {
-        CompleteTypeObject::Struct(s) => convert_struct(s, registry),
-        CompleteTypeObject::Enumerated(e) => convert_enum(e),
-        CompleteTypeObject::Union(u) => convert_union(u, registry),
-        CompleteTypeObject::Sequence(s) => convert_sequence(s, registry),
-        CompleteTypeObject::Array(a) => convert_array(a, registry),
-        CompleteTypeObject::Bitmask(b) => convert_bitmask(b),
-        // Bitset and Alias are less common - return as primitive for now
-        CompleteTypeObject::Bitset(_) => {
-            Arc::new(TypeDescriptor::primitive("bitset", PrimitiveKind::U64))
-        }
+        CompleteTypeObject::Struct(s) => convert_struct(s, registry, exact),
+        CompleteTypeObject::Enumerated(e) => convert_enum(e, exact),
+        CompleteTypeObject::Union(u) => convert_union(u, registry, exact),
+        CompleteTypeObject::Sequence(s) => convert_sequence(s, registry, exact),
+        CompleteTypeObject::Array(a) => convert_array(a, registry, exact),
+        CompleteTypeObject::Bitmask(b) => convert_bitmask(b, exact),
+        // A bitset's layout is its declared bit fields, which this module has
+        // no descriptor for: the 64-bit holder is a guess at its width.
+        CompleteTypeObject::Bitset(_) => stand_in("bitset", PrimitiveKind::U64, exact),
         CompleteTypeObject::Alias(a) => {
             // Alias is just a typedef - resolve to underlying type
-            type_identifier_to_descriptor(&a.body.common.related_type, registry)
+            type_identifier_to_descriptor(&a.body.common.related_type, registry, exact)
         }
-        CompleteTypeObject::Map(_) => {
-            // Map support requires key-value pair descriptor
-            Arc::new(TypeDescriptor::primitive("map", PrimitiveKind::U8))
-        }
-        CompleteTypeObject::Annotation(_) => {
-            // Annotations are metadata, not data types
-            Arc::new(TypeDescriptor::primitive("annotation", PrimitiveKind::U8))
-        }
+        // A map has no `TypeKind`, so no descriptor can describe one without
+        // inventing a layout.
+        CompleteTypeObject::Map(_) => stand_in("map", PrimitiveKind::U8, exact),
+        // An annotation is metadata, not a data type: it has no wire form at
+        // all, so one byte is as wrong as any other answer.
+        CompleteTypeObject::Annotation(_) => stand_in("annotation", PrimitiveKind::U8, exact),
     }
 }
 
@@ -221,6 +245,7 @@ fn convert_type_object<R: TypeRegistry>(
 fn convert_struct<R: TypeRegistry>(
     s: &CompleteStructType,
     registry: Option<&R>,
+    exact: &mut bool,
 ) -> Arc<TypeDescriptor> {
     let name = s.header.detail.type_name.clone();
 
@@ -229,7 +254,8 @@ fn convert_struct<R: TypeRegistry>(
         .iter()
         .map(|member| {
             let field_name = member.detail.name.clone();
-            let field_type = type_identifier_to_descriptor(&member.common.member_type_id, registry);
+            let field_type =
+                type_identifier_to_descriptor(&member.common.member_type_id, registry, exact);
             let is_optional = member.common.member_flags.contains(MemberFlag::IS_OPTIONAL);
             let try_construct = member_flag_to_try_construct(member.common.member_flags);
 
@@ -282,7 +308,7 @@ fn convert_struct<R: TypeRegistry>(
 }
 
 /// Convert a CompleteEnumeratedType to TypeDescriptor.
-fn convert_enum(e: &CompleteEnumeratedType) -> Arc<TypeDescriptor> {
+fn convert_enum(e: &CompleteEnumeratedType, exact: &mut bool) -> Arc<TypeDescriptor> {
     let name = e.header.detail.type_name.clone();
 
     let variants: Vec<EnumVariant> = e
@@ -303,7 +329,10 @@ fn convert_enum(e: &CompleteEnumeratedType) -> Arc<TypeDescriptor> {
         9..=16 => PrimitiveKind::I16,
         17..=32 => PrimitiveKind::U32,
         other => {
+            // A guessed holder width is a guessed number of bytes, so this
+            // member AND every one after it would be read at the wrong offset.
             log::warn!("[xtypes] enum {name}: bit_bound {other} outside 1..=32, read as 32");
+            *exact = false;
             PrimitiveKind::U32
         }
     };
@@ -317,9 +346,10 @@ fn convert_enum(e: &CompleteEnumeratedType) -> Arc<TypeDescriptor> {
 fn convert_union<R: TypeRegistry>(
     u: &CompleteUnionType,
     registry: Option<&R>,
+    exact: &mut bool,
 ) -> Arc<TypeDescriptor> {
     let name = u.header.detail.type_name.clone();
-    let discriminator = type_identifier_to_descriptor(&u.header.discriminator, registry);
+    let discriminator = type_identifier_to_descriptor(&u.header.discriminator, registry, exact);
 
     let mut default_case: Option<Box<UnionCase>> = None;
 
@@ -328,7 +358,8 @@ fn convert_union<R: TypeRegistry>(
         .iter()
         .map(|member| {
             let case_name = member.detail.name.clone();
-            let case_type = type_identifier_to_descriptor(&member.common.member_type_id, registry);
+            let case_type =
+                type_identifier_to_descriptor(&member.common.member_type_id, registry, exact);
             let labels: Vec<i64> = member.common.label_seq.iter().map(|&v| v as i64).collect();
             let is_default = member.common.member_flags.contains(MemberFlag::IS_DEFAULT);
 
@@ -396,18 +427,34 @@ fn convert_union<R: TypeRegistry>(
     )
 }
 
-/// Convert a CompleteSequenceType to TypeDescriptor.
-fn convert_sequence<R: TypeRegistry>(
-    s: &CompleteSequenceType,
-    registry: Option<&R>,
-) -> Arc<TypeDescriptor> {
-    let element_type = type_identifier_to_descriptor(&s.element.type_id, registry);
-    let max_length = if s.header.bound == 0 {
-        None
-    } else {
-        Some(s.header.bound as usize)
-    };
+/// The stand-in substituted for a layout this module cannot describe, and
+/// the ONE place that records that it happened.
+///
+/// A stand-in is NOT inert, which its own documentation used to claim: it is
+/// a live primitive and it consumes its own width, so every member after it
+/// is read at the wrong offset -- plausible numbers, no error. A descriptor
+/// that contains one therefore does not describe the wire, and
+/// [`type_descriptor_from_xtypes_checked`] refuses to return it.
+///
+/// `exact` is cleared here rather than at each site, because the question
+/// "can this layout be described exactly?" has exactly one answer and the
+/// converter is what knows it: a separate walk answering the same question
+/// would be a second copy to keep in step.
+fn stand_in(name: &str, kind: PrimitiveKind, exact: &mut bool) -> Arc<TypeDescriptor> {
+    *exact = false;
+    Arc::new(TypeDescriptor::primitive(name, kind))
+}
 
+/// Opaque stand-in for a collection layout with no exact decoder.
+fn opaque_collection(exact: &mut bool) -> Arc<TypeDescriptor> {
+    stand_in("plain_collection", PrimitiveKind::U8, exact)
+}
+
+/// Build the sequence descriptor shared by the plain and COMPLETE forms.
+fn sequence_descriptor(
+    element_type: Arc<TypeDescriptor>,
+    max_length: Option<usize>,
+) -> Arc<TypeDescriptor> {
     Arc::new(TypeDescriptor::new(
         format!("sequence<{}>", element_type.name),
         TypeKind::Sequence(SequenceDescriptor {
@@ -417,67 +464,132 @@ fn convert_sequence<R: TypeRegistry>(
     ))
 }
 
+/// Build the array descriptor shared by the plain and COMPLETE forms.
+///
+/// The dimensions come from a remote peer, so the element count is computed
+/// with a checked product: `[u32::MAX; 3]` overflows `usize`, which panics a
+/// debug build and silently wraps a release one. A missing, zero or
+/// overflowing dimension has no exact decoder and yields [`opaque_collection`].
+fn array_descriptor(
+    element_type: Arc<TypeDescriptor>,
+    dims: Vec<u32>,
+    exact: &mut bool,
+) -> Arc<TypeDescriptor> {
+    // One node's own dimensions: the converter builds a descriptor per node
+    // and has no view of the arrays above it. The cumulative ceiling belongs
+    // to the resolution walk, which carries that context and is the gate every
+    // discovered type passes.
+    let Some(length) = array_element_count(&dims, 1) else {
+        return opaque_collection(exact);
+    };
+    let suffix: String = dims.iter().map(|d| format!("[{}]", d)).collect();
+    Arc::new(TypeDescriptor::new(
+        format!("{}{}", element_type.name, suffix),
+        TypeKind::Array(ArrayDescriptor {
+            element_type,
+            length,
+            dims,
+        }),
+    ))
+}
+
+/// Largest fixed array the dynamic decoder will describe.
+///
+/// A peer announces the dimensions, and `usize` does not overflow until far
+/// past anything a sample could carry: `[1000000, 1000000]` multiplies
+/// cleanly to a million million. A fixed array is materialised in full --
+/// including as default values, where no wire bytes bound it at all -- so
+/// the ceiling is what keeps a declaration from standing in for a payload.
+/// One mebi-element covers any real IDL array while staying cheap to refuse.
+const MAX_ARRAY_ELEMENTS: usize = 1 << 20;
+
+/// Total element count of an array, or `None` when the dimensions have no
+/// exact decoder: an empty bound sequence, a zero dimension, a product that
+/// does not fit in `usize`, or one above [`MAX_ARRAY_ELEMENTS`].
+///
+/// `enclosing` is how many times one element of this array is itself
+/// materialised by the arrays around it, and the ceiling applies to the whole
+/// product. A per-node check would let `[1024][1024]` of `[1024][1024]` pass
+/// with a million million leaves, which is what the ceiling exists to refuse;
+/// a caller with no enclosing array passes 1.
+pub(crate) fn array_element_count(dims: &[u32], enclosing: usize) -> Option<usize> {
+    if dims.is_empty() || dims.contains(&0) {
+        return None;
+    }
+    dims.iter()
+        .try_fold(enclosing, |acc, &d| acc.checked_mul(d as usize))
+        .filter(|&count| count <= MAX_ARRAY_ELEMENTS)
+}
+
+/// Convert a CompleteSequenceType to TypeDescriptor.
+fn convert_sequence<R: TypeRegistry>(
+    s: &CompleteSequenceType,
+    registry: Option<&R>,
+    exact: &mut bool,
+) -> Arc<TypeDescriptor> {
+    let element_type = type_identifier_to_descriptor(&s.element.type_id, registry, exact);
+    let max_length = if s.header.bound == 0 {
+        None
+    } else {
+        Some(s.header.bound as usize)
+    };
+    sequence_descriptor(element_type, max_length)
+}
+
 /// Convert a CompleteArrayType to TypeDescriptor.
 fn convert_array<R: TypeRegistry>(
     a: &CompleteArrayType,
     registry: Option<&R>,
+    exact: &mut bool,
 ) -> Arc<TypeDescriptor> {
-    let element_type = type_identifier_to_descriptor(&a.element.type_id, registry);
-
-    // For multi-dimensional arrays, compute total length
-    let total_length: usize = a.header.bound_seq.iter().map(|&d| d as usize).product();
-
-    // Format name with dimensions
-    let dims: String = a
-        .header
-        .bound_seq
-        .iter()
-        .map(|d| format!("[{}]", d))
-        .collect::<Vec<_>>()
-        .join("");
-
-    Arc::new(TypeDescriptor::new(
-        format!("{}{}", element_type.name, dims),
-        TypeKind::Array(ArrayDescriptor {
-            element_type,
-            length: total_length,
-            dims: a.header.bound_seq.to_vec(),
-        }),
-    ))
+    let element_type = type_identifier_to_descriptor(&a.element.type_id, registry, exact);
+    array_descriptor(element_type, a.header.bound_seq.to_vec(), exact)
 }
 
 /// Convert a CompleteBitmaskType to TypeDescriptor.
 ///
 /// Bitmask is converted to an enum-like structure where each flag is a variant.
-fn convert_bitmask(b: &CompleteBitmaskType) -> Arc<TypeDescriptor> {
+fn convert_bitmask(b: &CompleteBitmaskType, exact: &mut bool) -> Arc<TypeDescriptor> {
     let name = b.header.detail.type_name.clone();
 
-    // Convert bit flags to enum variants (position as value)
+    // Bitmask is represented as an enum whose variant values are the flag
+    // masks, marked as a bitmask, held in UInt8 to UInt64 by @bit_bound,
+    // the inverse of `bitmask_bit_bound`.
+    if bitmask_holder_width(b.header.bit_bound).is_none() {
+        // Same reasoning as the enum holder: a guessed width misreads this
+        // member and every one after it.
+        *exact = false;
+    }
+    let (underlying, width) = bitmask_holder(b.header.bit_bound, &name);
+
+    // Each flag becomes a variant whose value is its mask. `position` is a
+    // `u16` read off the wire, so a peer can name a bit no holder has, and
+    // shifting by it is not a mask: it overflows (a release build wraps to
+    // `position % 64` and names a different bit). Such a flag is dropped
+    // rather than given a plausible mask; `LayoutWalk` refuses the type
+    // outright, so nothing on the resolution path decodes against a bitmask
+    // missing a flag.
     let variants: Vec<EnumVariant> = b
         .flag_seq
         .iter()
-        .map(|flag| {
-            let flag_name = flag.detail.name.clone();
-            let position = flag.common.position as i64;
-            EnumVariant::new(flag_name, 1i64 << position)
+        .filter_map(|flag| {
+            let position = flag.common.position;
+            if u32::from(position) >= width {
+                log::warn!(
+                    "[xtypes] bitmask {name}: flag {} at position {position} is outside its \
+                     {width}-bit holder, dropped",
+                    flag.detail.name
+                );
+                // The holder's width is unchanged, so the bytes still line up,
+                // but the type is no longer the one the peer declared: a named
+                // bit is gone.
+                *exact = false;
+                return None;
+            }
+            Some(EnumVariant::new(flag.detail.name.clone(), 1i64 << position))
         })
         .collect();
 
-    // Bitmask is represented as an enum whose variant values are the flag
-    // masks, marked as a bitmask, held in UInt8 to UInt64 by @bit_bound
-    // (DDS-XTypes 1.3 Table 40), the inverse of `bitmask_bit_bound`.
-    // A bound outside 1..=64 (DDS-XTypes 1.3 7.2.2.4.1) is malformed and is
-    // read as the default, 32, as the enum arm does: 0 is not a 64-bit holder.
-    let underlying = match b.header.bit_bound {
-        1..=8 => PrimitiveKind::U8,
-        9..=16 => PrimitiveKind::U16,
-        17..=32 => PrimitiveKind::U32,
-        33..=64 => PrimitiveKind::U64,
-        other => {
-            log::warn!("[xtypes] bitmask {name}: bit_bound {other} outside 1..=64, read as 32");
-            PrimitiveKind::U32
-        }
-    };
     Arc::new(TypeDescriptor::new(
         name,
         TypeKind::Enum(EnumDescriptor::new_bitmask(variants).with_underlying(underlying)),
@@ -493,9 +605,21 @@ fn convert_bitmask(b: &CompleteBitmaskType) -> Arc<TypeDescriptor> {
 fn type_identifier_to_descriptor<R: TypeRegistry>(
     type_id: &TypeIdentifier,
     registry: Option<&R>,
+    exact: &mut bool,
 ) -> Arc<TypeDescriptor> {
     match type_id {
         TypeIdentifier::Primitive(kind) => {
+            // `xtypes_kind_to_primitive` has no exact answer for every kind:
+            // TK_CHAR16 lands on a ONE-byte `Char` where a wide character is
+            // wider, and an unrecognised kind falls back to `U8`. Both read
+            // the wrong number of bytes and shift everything after them.
+            if !primitive_kind_is_exact(*kind) {
+                return stand_in(
+                    &format!("{:?}", kind),
+                    xtypes_kind_to_primitive(*kind),
+                    exact,
+                );
+            }
             let prim = xtypes_kind_to_primitive(*kind);
             Arc::new(TypeDescriptor::primitive(format!("{:?}", kind), prim))
         }
@@ -555,35 +679,77 @@ fn type_identifier_to_descriptor<R: TypeRegistry>(
         TypeIdentifier::Minimal(hash) | TypeIdentifier::Complete(hash) => {
             if let Some(reg) = registry {
                 if let Some(type_object) = reg.lookup(hash) {
-                    return convert_type_object(type_object, registry);
+                    return convert_type_object(type_object, registry, exact);
                 }
             }
-            // Fallback: no registry or hash not found.
-            Arc::new(TypeDescriptor::primitive("nested", PrimitiveKind::U8))
+            // No registry, or this hash is not in it: the member's layout is
+            // unknown, so there is nothing faithful to return.
+            stand_in("nested", PrimitiveKind::U8, exact)
         }
         // Strongly connected components (cyclic types)
-        TypeIdentifier::StronglyConnected { .. } => {
-            Arc::new(TypeDescriptor::primitive("cyclic", PrimitiveKind::U8))
+        TypeIdentifier::StronglyConnected { .. } => stand_in("cyclic", PrimitiveKind::U8, exact),
+        // Plain collections carry their element type inline, so they are
+        // synthesised recursively: a `sequence<float, 180>` member becomes a
+        // sequence of 180 floats and decodes, where the former placeholder
+        // claimed a single byte and shifted every following member.
+        //
+        // A bound of 0 means unbounded (DDS-XTypes v1.3 sec. 7.3.4.4), which
+        // is a real sequence, not a missing one.
+        TypeIdentifier::PlainSequenceSmall(d) => sequence_descriptor(
+            type_identifier_to_descriptor(&d.element_identifier, registry, exact),
+            (d.bound != 0).then_some(d.bound as usize),
+        ),
+        TypeIdentifier::PlainSequenceLarge(d) => sequence_descriptor(
+            type_identifier_to_descriptor(&d.element_identifier, registry, exact),
+            (d.bound != 0).then_some(d.bound as usize),
+        ),
+        TypeIdentifier::PlainArraySmall(d) => array_descriptor(
+            type_identifier_to_descriptor(&d.element_identifier, registry, exact),
+            d.array_bound_seq.iter().copied().map(u32::from).collect(),
+            exact,
+        ),
+        TypeIdentifier::PlainArrayLarge(d) => array_descriptor(
+            type_identifier_to_descriptor(&d.element_identifier, registry, exact),
+            d.array_bound_seq.clone(),
+            exact,
+        ),
+        // A map has no `TypeKind` counterpart, so there is nothing faithful
+        // to build. Keep it opaque rather than inventing a layout.
+        TypeIdentifier::PlainMapSmall(_) | TypeIdentifier::PlainMapLarge(_) => {
+            opaque_collection(exact)
         }
-        // Plain collections -- the dynamic bridge does not yet model
-        // sequences / arrays / maps as first-class TypeDescriptors;
-        // fall back to an opaque `plain_collection` placeholder. The
-        // full recursive descriptor synthesis is tracked separately
-        // outside the scope of this module.
-        TypeIdentifier::PlainSequenceSmall(_)
-        | TypeIdentifier::PlainSequenceLarge(_)
-        | TypeIdentifier::PlainArraySmall(_)
-        | TypeIdentifier::PlainArrayLarge(_)
-        | TypeIdentifier::PlainMapSmall(_)
-        | TypeIdentifier::PlainMapLarge(_) => Arc::new(TypeDescriptor::primitive(
-            "plain_collection",
-            PrimitiveKind::U8,
-        )),
     }
 }
 
 /// Convert XTypes TypeKind to dynamic PrimitiveKind.
 // @audit-ok: Simple pattern matching (cyclo 18, cogni 1) - XTypes to PrimitiveKind conversion table
+/// Whether [`xtypes_kind_to_primitive`] maps this kind to a representation
+/// with the SAME wire width. It does not for every kind: TK_CHAR16 maps to a
+/// one-byte `Char`, and an unrecognised kind falls back to `U8`. A string
+/// kind counts as exact: its declared bound is dropped, which loses a
+/// validation, not a layout -- a CDR string carries its own length.
+fn primitive_kind_is_exact(kind: XTypesKind) -> bool {
+    matches!(
+        kind,
+        XTypesKind::TK_BOOLEAN
+            | XTypesKind::TK_BYTE
+            | XTypesKind::TK_INT8
+            | XTypesKind::TK_UINT8
+            | XTypesKind::TK_INT16
+            | XTypesKind::TK_UINT16
+            | XTypesKind::TK_INT32
+            | XTypesKind::TK_UINT32
+            | XTypesKind::TK_INT64
+            | XTypesKind::TK_UINT64
+            | XTypesKind::TK_FLOAT32
+            | XTypesKind::TK_FLOAT64
+            | XTypesKind::TK_FLOAT128
+            | XTypesKind::TK_CHAR8
+            | XTypesKind::TK_STRING8
+            | XTypesKind::TK_STRING16
+    )
+}
+
 fn xtypes_kind_to_primitive(kind: XTypesKind) -> PrimitiveKind {
     match kind {
         XTypesKind::TK_BOOLEAN => PrimitiveKind::Bool,
@@ -960,12 +1126,80 @@ fn bitmask_bit_bound(e: &EnumDescriptor) -> i16 {
 /// Bit position of a bitmask flag variant. The dynamic model stores each flag
 /// as an enum variant whose value is the flag's MASK (`1 << position`, set by
 /// the XML/IDL loaders), so the position is recovered as the trailing-zero
-/// count. A non-positive value (malformed input) maps to position 0.
+/// count.
+///
+/// The mask is a bit pattern, not a magnitude: the top bit of a 64-bit holder
+/// reads as a negative `i64`, and reading that as "no bit set" named position
+/// 0 instead -- the flag's name then travelled on a different bit than the one
+/// declared. An all-zero mask (malformed input) has no position and maps to 0.
 fn bitmask_flag_position(value: i64) -> u16 {
-    if value <= 0 {
+    let mask = value as u64;
+    if mask == 0 {
         return 0;
     }
-    u16::try_from(value.trailing_zeros()).unwrap_or(u16::MAX)
+    u16::try_from(mask.trailing_zeros()).unwrap_or(u16::MAX)
+}
+
+/// Width in bits of the integer that holds a bitmask of this declared bound
+/// (DDS-XTypes v1.3 Table 40), or `None` for a bound no holder has: outside
+/// `1..=64` the declaration is malformed (sec. 7.2.2.4.1).
+///
+/// The one door, so `LayoutWalk` refuses exactly the bounds the converter
+/// cannot honour: the holder width is how many bytes a sample is read as, so
+/// a guessed width misreads the member AND everything after it.
+pub(crate) fn bitmask_holder_width(bit_bound: i16) -> Option<u32> {
+    Some(match bit_bound {
+        1..=8 => 8,
+        9..=16 => 16,
+        17..=32 => 32,
+        33..=64 => 64,
+        _ => return None,
+    })
+}
+
+/// The holder of a bitmask of this declared bound. A malformed bound is read
+/// as the default, 32, as the enum arm does: 0 is not a 64-bit holder.
+fn bitmask_holder(bit_bound: i16, name: &str) -> (PrimitiveKind, u32) {
+    let Some(width) = bitmask_holder_width(bit_bound) else {
+        log::warn!("[xtypes] bitmask {name}: bit_bound {bit_bound} outside 1..=64, read as 32");
+        return (PrimitiveKind::U32, 32);
+    };
+    let kind = match width {
+        8 => PrimitiveKind::U8,
+        16 => PrimitiveKind::U16,
+        64 => PrimitiveKind::U64,
+        _ => PrimitiveKind::U32,
+    };
+    (kind, width)
+}
+
+/// The `CompleteTypeObject` a bitmask descriptor announces: the type served
+/// to a peer that resolves the bitmask's identity, and the object its
+/// equivalence hash is computed from. One builder, because a second copy of
+/// this mapping would have to be kept in step with `convert_bitmask` for the
+/// identity hash to stay the one the flags describe.
+fn bitmask_complete_type_object(
+    descriptor: &TypeDescriptor,
+    e: &EnumDescriptor,
+) -> CompleteTypeObject {
+    CompleteTypeObject::Bitmask(CompleteBitmaskType {
+        bitmask_flags: DYNAMIC_BITMASK_FLAGS,
+        header: CompleteBitmaskHeader {
+            bit_bound: bitmask_bit_bound(e),
+            detail: CompleteTypeDetail::new(&descriptor.name),
+        },
+        flag_seq: e
+            .variants
+            .iter()
+            .map(|v| CompleteBitflag {
+                common: CommonBitflag {
+                    position: bitmask_flag_position(v.value),
+                    flags: BitflagFlag(0),
+                },
+                detail: CompleteMemberDetail::new(&v.name),
+            })
+            .collect(),
+    })
 }
 
 /// Build the `TypeIdentifier` for a bitmask used as a union discriminator,
@@ -980,25 +1214,9 @@ fn bitmask_descriptor_to_type_identifier(
 ) -> Option<TypeIdentifier> {
     let bit_bound = bitmask_bit_bound(e);
     if kind == EquivalenceKind::Complete {
-        let complete = CompleteTypeObject::Bitmask(CompleteBitmaskType {
-            bitmask_flags: DYNAMIC_BITMASK_FLAGS,
-            header: CompleteBitmaskHeader {
-                bit_bound,
-                detail: CompleteTypeDetail::new(&descriptor.name),
-            },
-            flag_seq: e
-                .variants
-                .iter()
-                .map(|v| CompleteBitflag {
-                    common: CommonBitflag {
-                        position: bitmask_flag_position(v.value),
-                        flags: BitflagFlag(0),
-                    },
-                    detail: CompleteMemberDetail::new(&v.name),
-                })
-                .collect(),
-        });
-        let hash = complete.compute_equivalence_hash().ok()?;
+        let hash = bitmask_complete_type_object(descriptor, e)
+            .compute_equivalence_hash()
+            .ok()?;
         return Some(TypeIdentifier::Complete(hash));
     }
     let minimal = MinimalTypeObject::Bitmask(MinimalBitmaskType {
@@ -1552,6 +1770,10 @@ fn type_descriptor_to_xtypes_impl(
         // The CompleteEnumeratedType is identical regardless of `kind` (it has
         // no hash-based members), so no equivalence selection is needed here.
         TypeKind::Enum(e) if !e.is_bitmask => Some(descriptor_enum_to_xtypes(descriptor, e)),
+        // A bitmask likewise has no hash-based members. It is never a topic
+        // type, but it IS the object a peer resolves when a member references
+        // the bitmask by hash, so it must be reachable from the descriptor.
+        TypeKind::Enum(e) => Some(bitmask_complete_type_object(descriptor, e)),
         _ => None,
     }
 }
@@ -1628,24 +1850,7 @@ fn collect_nested_impl(
         TypeKind::Enum(e) => {
             // Retain the bitmask object for members, collection elements and
             // union discriminators, all of which carry its named identity.
-            let to = CompleteTypeObject::Bitmask(CompleteBitmaskType {
-                bitmask_flags: DYNAMIC_BITMASK_FLAGS,
-                header: CompleteBitmaskHeader {
-                    bit_bound: bitmask_bit_bound(e),
-                    detail: CompleteTypeDetail::new(&desc.name),
-                },
-                flag_seq: e
-                    .variants
-                    .iter()
-                    .map(|v| CompleteBitflag {
-                        common: CommonBitflag {
-                            position: bitmask_flag_position(v.value),
-                            flags: BitflagFlag(0),
-                        },
-                        detail: CompleteMemberDetail::new(&v.name),
-                    })
-                    .collect(),
-            });
+            let to = bitmask_complete_type_object(desc, e);
             if let Some(hash) = complete_type_object_minimal_hash(&to) {
                 out.entry(hash).or_insert_with(|| to.clone());
                 insert_complete_identity(out, hash, to);
@@ -2567,6 +2772,290 @@ mod tests {
         } else {
             panic!("Expected Union type");
         }
+    }
+
+    #[test]
+    fn a_flag_position_wider_than_the_holder_has_no_mask() {
+        // `position` is a u16 read off the wire, so a peer can announce a
+        // position no integer holder can represent. Shifting by it is not a
+        // mask: in a debug build it aborts the conversion, in a release build
+        // it wraps to position % 64 and names a bit that is not the one
+        // declared.
+        let bitmask = |position: u16| {
+            CompleteTypeObject::Bitmask(CompleteBitmaskType {
+                bitmask_flags: DYNAMIC_BITMASK_FLAGS,
+                header: CompleteBitmaskHeader {
+                    bit_bound: 64,
+                    detail: CompleteTypeDetail::new("Flags"),
+                },
+                flag_seq: vec![CompleteBitflag {
+                    common: CommonBitflag {
+                        position,
+                        flags: BitflagFlag(0),
+                    },
+                    detail: CompleteMemberDetail::new("flag"),
+                }],
+            })
+        };
+        let descriptor = type_descriptor_from_xtypes(&bitmask(64));
+        let TypeKind::Enum(e) = &descriptor.kind else {
+            panic!("expected an enum-shaped bitmask");
+        };
+        assert_eq!(
+            e.variants.len(),
+            0,
+            "a position outside the holder names no bit: {:?}",
+            e.variants.iter().map(|v| v.value).collect::<Vec<_>>()
+        );
+    }
+
+    /// A stand-in for a layout this module cannot describe is a LIVE `U8`:
+    /// it consumes one byte, so every member after it is read at the wrong
+    /// offset. Its own doc calls it "inert", and it is not.
+    ///
+    /// This matters because `LayoutWalk` is not the only door: the InfluxDB
+    /// sink converts a REMOTE TypeObject straight from discovery, with no
+    /// gate and no registry, and decodes samples against the result. Three
+    /// stand-ins reach that path -- a hash member with no registry
+    /// ("nested"), a strongly connected component ("cyclic") and a collection
+    /// with no exact layout ("plain_collection").
+    ///
+    /// The wire comes from our own encoder, so the only claim in this test is
+    /// what a faithful descriptor says the bytes are.
+    #[test]
+    fn an_opaque_stand_in_consumes_a_byte_and_shifts_every_member_after_it() {
+        use crate::dynamic::{encode_dynamic, DynamicData, DynamicValue, Extensibility};
+        let u32_t = Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let inner = Arc::new(
+            TypeDescriptor::struct_type(
+                "Inner",
+                vec![
+                    FieldDescriptor::new("a", u32_t.clone()),
+                    FieldDescriptor::new("b", u32_t.clone()),
+                ],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        let faithful = Arc::new(
+            TypeDescriptor::struct_type(
+                "Outer",
+                vec![
+                    FieldDescriptor::new("inner", inner),
+                    FieldDescriptor::new("tail", u32_t.clone()),
+                ],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        let mut inner_map = std::collections::HashMap::new();
+        inner_map.insert("a".to_string(), DynamicValue::U32(11));
+        inner_map.insert("b".to_string(), DynamicValue::U32(22));
+        let mut map = std::collections::HashMap::new();
+        map.insert("inner".to_string(), DynamicValue::Struct(inner_map));
+        map.insert("tail".to_string(), DynamicValue::U32(0xDEAD));
+        let data = DynamicData::from_value(&faithful, DynamicValue::Struct(map)).unwrap();
+        let bytes = encode_dynamic(&data).expect("our own encoder produces the wire");
+        assert_eq!(bytes.len(), 12, "three 4-byte members back to back");
+
+        // What an ungated caller gets: the nested member is announced by hash,
+        // and with no registry it becomes a one-byte stand-in.
+        let announced = CompleteTypeObject::Struct(CompleteStructType {
+            struct_flags: StructTypeFlag::IS_FINAL,
+            header: CompleteStructHeader {
+                base_type: None,
+                detail: CompleteTypeDetail::new("Outer"),
+            },
+            member_seq: vec![
+                CompleteStructMember {
+                    common: CommonStructMember {
+                        member_id: 0,
+                        member_flags: MemberFlag::empty(),
+                        member_type_id: TypeIdentifier::Complete(EquivalenceHash::from_bytes(
+                            [7; 14],
+                        )),
+                    },
+                    detail: CompleteMemberDetail::new("inner"),
+                },
+                CompleteStructMember {
+                    common: CommonStructMember {
+                        member_id: 1,
+                        member_flags: MemberFlag::empty(),
+                        member_type_id: TypeIdentifier::TK_UINT32,
+                    },
+                    detail: CompleteMemberDetail::new("tail"),
+                },
+            ],
+        });
+        let ungated = type_descriptor_from_xtypes(&announced);
+        let TypeKind::Struct(fields) = &ungated.kind else {
+            panic!("expected a struct");
+        };
+        assert_eq!(
+            fields[0].type_desc.kind,
+            TypeKind::Primitive(PrimitiveKind::U8),
+            "the stand-in is a live one-byte primitive, not something inert"
+        );
+
+        let decoded = crate::dynamic::decode_dynamic(&bytes, &ungated)
+            .expect("it decodes, which is the whole problem");
+        let DynamicValue::Struct(out) = decoded.value() else {
+            panic!("expected a struct");
+        };
+        // The stand-in eats byte 0, the cursor realigns to 4, and `tail` is
+        // read off the SECOND member of the nested struct.
+        assert_eq!(
+            out.get("tail"),
+            Some(&DynamicValue::U32(22)),
+            "tail reads 22 -- the nested struct's `b` -- instead of 0xDEAD, with no error"
+        );
+
+        // Which is why a caller that is about to DECODE must use the checked
+        // conversion: it refuses to hand back a descriptor that does not
+        // describe the wire.
+        assert!(
+            type_descriptor_from_xtypes_checked(&announced, None::<&HashMapTypeRegistry>).is_none(),
+            "a conversion that had to stand in for a layout must not be returned"
+        );
+        // And it is not refusing everything: the same struct with an inline
+        // member it CAN describe comes back.
+        let describable = CompleteTypeObject::Struct(CompleteStructType {
+            struct_flags: StructTypeFlag::IS_FINAL,
+            header: CompleteStructHeader {
+                base_type: None,
+                detail: CompleteTypeDetail::new("Outer"),
+            },
+            member_seq: vec![CompleteStructMember {
+                common: CommonStructMember {
+                    member_id: 0,
+                    member_flags: MemberFlag::empty(),
+                    member_type_id: TypeIdentifier::TK_UINT32,
+                },
+                detail: CompleteMemberDetail::new("tail"),
+            }],
+        });
+        assert!(
+            type_descriptor_from_xtypes_checked(&describable, None::<&HashMapTypeRegistry>)
+                .is_some(),
+            "an exactly describable layout must still convert"
+        );
+    }
+
+    /// Every loss now funnels through one `stand_in` call or one explicit
+    /// `*exact = false`, which is the point of having a single place: a new
+    /// stand-in cannot forget to report itself. This covers five distinct
+    /// loss paths, so the funnel is exercised rather than argued.
+    ///
+    /// Not every path is constructed here -- a bitset, an annotation and a
+    /// strongly connected component need a good deal of scaffolding to build
+    /// and go through the SAME `stand_in`. That is stated rather than left
+    /// for a reader to assume.
+    #[test]
+    fn every_kind_of_loss_makes_the_checked_conversion_refuse() {
+        use crate::xtypes::{
+            CollectionElementFlag, CompleteEnumeratedHeader, CompleteEnumeratedType, EnumTypeFlag,
+            PlainCollectionHeader, PlainMapSTypeDefn,
+        };
+        let holder = |id: TypeIdentifier| {
+            CompleteTypeObject::Struct(CompleteStructType {
+                struct_flags: StructTypeFlag::IS_FINAL,
+                header: CompleteStructHeader {
+                    base_type: None,
+                    detail: CompleteTypeDetail::new("Holder"),
+                },
+                member_seq: vec![CompleteStructMember {
+                    common: CommonStructMember {
+                        member_id: 0,
+                        member_flags: MemberFlag::empty(),
+                        member_type_id: id,
+                    },
+                    detail: CompleteMemberDetail::new("m"),
+                }],
+            })
+        };
+        let cases: Vec<(&str, CompleteTypeObject)> = vec![
+            (
+                "a member announced by hash with no registry to resolve it",
+                holder(TypeIdentifier::Complete(EquivalenceHash::from_bytes(
+                    [5; 14],
+                ))),
+            ),
+            (
+                "a wide character, which maps to a one-byte Char here",
+                holder(TypeIdentifier::TK_CHAR16),
+            ),
+            (
+                "a map, which has no TypeKind at all",
+                holder(TypeIdentifier::PlainMapSmall(PlainMapSTypeDefn {
+                    header: PlainCollectionHeader {
+                        equiv_kind: EquivalenceKind::Complete,
+                        element_flags: CollectionElementFlag::TRY_CONSTRUCT1,
+                    },
+                    bound: 4,
+                    element_identifier: Box::new(TypeIdentifier::TK_UINT32),
+                    key_flags: CollectionElementFlag::TRY_CONSTRUCT1,
+                    key_identifier: Box::new(TypeIdentifier::TK_UINT32),
+                })),
+            ),
+            (
+                "a bitmask whose declared bound names no holder",
+                CompleteTypeObject::Bitmask(CompleteBitmaskType {
+                    bitmask_flags: DYNAMIC_BITMASK_FLAGS,
+                    header: CompleteBitmaskHeader {
+                        bit_bound: 65,
+                        detail: CompleteTypeDetail::new("Flags"),
+                    },
+                    flag_seq: vec![],
+                }),
+            ),
+            (
+                "an enum whose declared bound names no holder",
+                CompleteTypeObject::Enumerated(CompleteEnumeratedType {
+                    enum_flags: EnumTypeFlag::empty(),
+                    header: CompleteEnumeratedHeader {
+                        bit_bound: 33,
+                        detail: CompleteTypeDetail::new("Mode"),
+                    },
+                    literal_seq: vec![],
+                }),
+            ),
+        ];
+
+        let mut accepted = Vec::new();
+        for (what, object) in cases {
+            if type_descriptor_from_xtypes_checked(&object, None::<&HashMapTypeRegistry>).is_some()
+            {
+                accepted.push(what);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "the checked conversion returned a descriptor for: {}",
+            accepted.join("; ")
+        );
+    }
+
+    #[test]
+    fn the_top_bit_of_a_64_bit_bitmask_keeps_its_position() {
+        // A flag's stored value is its MASK, a bit pattern. Bit 63 of a
+        // 64-bit holder reads as a negative i64, and reading that as "no bit"
+        // names position 0 instead -- so the flag and the peer disagree on
+        // which bit carries the name, and the type's identity hash is that of
+        // a different type.
+        let e = EnumDescriptor::new_bitmask(vec![
+            EnumVariant::new("low", 1),
+            EnumVariant::new("top", 1i64 << 63),
+        ])
+        .with_underlying(PrimitiveKind::U64);
+        let descriptor = TypeDescriptor::new("Flags", TypeKind::Enum(e.clone()));
+        let Some(TypeIdentifier::Complete(_)) =
+            bitmask_descriptor_to_type_identifier(&descriptor, &e, EquivalenceKind::Complete)
+        else {
+            panic!("a bitmask has a Complete identity");
+        };
+        assert_eq!(
+            bitmask_flag_position(1i64 << 63),
+            63,
+            "the top bit of the holder is position 63"
+        );
     }
 
     // -- TypeRegistry tests -------------------------------------------------

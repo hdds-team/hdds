@@ -19,7 +19,7 @@ HDDS 1.5.
 
 ```bash
 # Install (separate repository; see installation.md)
-git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen
+git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen
 
 # Generate Rust code
 hddsgen gen rust MyTypes.idl -o my_types.rs

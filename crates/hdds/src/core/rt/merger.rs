@@ -80,6 +80,32 @@ pub type SampleFilter = Arc<dyn Fn(&[u8], CdrVersion) -> bool + Send + Sync>;
 pub(crate) type SampleGate =
     Arc<dyn Fn(&IndexEntry, &[u8], Option<[u8; 16]>) -> bool + Send + Sync>;
 
+/// The gate of a registration of a service reader, or on a service writer's
+/// merger: a service reader takes the OOB service frame entries only (a local
+/// pairing is OOB, and an IB16 frame addresses a peer of another vendor), any
+/// other reader the plain body entries only. `inner` is the registration's own
+/// gate, asked only for an entry of the reader's framing, so a refused entry
+/// is never recorded by it.
+pub(crate) fn framing_gate(service_reader: bool, inner: Option<SampleGate>) -> SampleGate {
+    Arc::new(
+        move |entry: &IndexEntry, bytes: &[u8], key: Option<[u8; 16]>| {
+            if entry.is_service_frame() != service_reader {
+                return false;
+            }
+            if service_reader
+                && crate::dds::service_frame::family_of_frame(bytes)
+                    != Some(crate::dds::service_frame::FAMILY_OOB)
+            {
+                return false;
+            }
+            match inner.as_ref() {
+                Some(gate) => gate(entry, bytes, key),
+                None => true,
+            }
+        },
+    )
+}
+
 /// The instance key hash of the sample being pushed, computed at most once
 /// and only if a gated registration asks for it.
 type KeyOnDemand<'a> = &'a dyn Fn() -> Option<[u8; 16]>;
@@ -1285,6 +1311,11 @@ pub struct TopicMerger {
     sole_reader: AtomicUsize,
     /// Optional history cache + slab pool for TRANSIENT_LOCAL/PERSISTENT durability
     durability_state: Option<(Arc<HistoryCache>, Arc<SlabPool>)>,
+    /// Whether the writer behind this merger is a service endpoint. Its
+    /// local readers are then split by framing: a service reader takes the
+    /// service frame entry, any other reader the plain body entry
+    /// (`MergerReader::with_framing`).
+    service_writer: AtomicBool,
     /// The writer this merger belongs to, set once by the writer's builder
     /// before any reader binds (see [`MergerWriter`]).
     writer: OnceLock<MergerWriter>,
@@ -1323,6 +1354,7 @@ impl TopicMerger {
             overflow_active: AtomicUsize::new(0),
             sole_reader: AtomicUsize::new(0),
             durability_state: None,
+            service_writer: AtomicBool::new(false),
             writer: OnceLock::new(),
             local_group: OnceLock::new(),
             local_wakes: std::sync::Mutex::new(Vec::new()),
@@ -1351,6 +1383,7 @@ impl TopicMerger {
             overflow_active: AtomicUsize::new(0),
             sole_reader: AtomicUsize::new(0),
             durability_state: Some((cache, slab_pool)),
+            service_writer: AtomicBool::new(false),
             writer: OnceLock::new(),
             local_group: OnceLock::new(),
             local_wakes: std::sync::Mutex::new(Vec::new()),
@@ -1519,6 +1552,17 @@ impl TopicMerger {
                 }
             }
         }
+    }
+
+    /// Mark the writer behind this merger as a service endpoint. Its entries
+    /// are then framed per local reader (`MergerReader::with_framing`).
+    pub(crate) fn mark_service_writer(&self) {
+        self.service_writer.store(true, Ordering::Release);
+    }
+
+    /// Whether the writer behind this merger is a service endpoint.
+    pub(crate) fn is_service_writer(&self) -> bool {
+        self.service_writer.load(Ordering::Acquire)
     }
 
     /// Name the writer this merger belongs to. The first call wins.
@@ -1864,6 +1908,10 @@ impl TopicMerger {
                 }
                 entry.mark_local_replay();
                 entry.mark_lifecycle(lifecycle);
+                // The journal of a service writer holds its frames only.
+                if lifecycle == 0 && self.is_service_writer() {
+                    entry.set_service_frame();
+                }
                 // GROUP replay joins all readers already attached at the
                 // next access transition, outside the binding locks.
                 if reader.bracket_depth().is_some() && self.local_group.get().is_some() {

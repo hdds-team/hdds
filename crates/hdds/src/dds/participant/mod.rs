@@ -76,6 +76,7 @@
 
 mod adopt;
 mod announce;
+pub(crate) use self::announce::type_object_has_key;
 mod builder;
 #[cfg(test)]
 mod false_departure_tests;

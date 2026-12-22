@@ -1882,12 +1882,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_participant_without_a_shm_peer_runs_no_shm_poller() {
+        // This participant is real and binds the RTPS ports of its domain,
+        // so the domain is leased rather than written as a number the pool
+        // can hand to a concurrent test.
+        let domain = crate::test_support::domains::unique_domain();
         for policy in [
             crate::transport::shm::ShmPolicy::Disable,
             crate::transport::shm::ShmPolicy::Prefer,
         ] {
             let participant = Participant::builder("shm_no_poller")
-                .domain_id(231)
+                .domain_id(domain.id())
                 .shm_policy(policy)
                 .build()
                 .expect("participant");
@@ -1953,11 +1957,15 @@ mod tests {
             .unwrap();
         let receiver_addr = receiver.local_addr().unwrap();
 
+        // The discovery ports are reserved explicitly, but the domain still
+        // decides the rest of this real participant's RTPS ports, so it is
+        // leased rather than written as a number the pool can hand out.
+        let domain = crate::test_support::domains::unique_domain();
         let participant = crate::test_support::ports::with_reserved_ports(
             8,
             |[spdp_multicast, sedp_unicast, user_unicast]| {
                 Participant::builder("seed-peer-spdp-test")
-                    .domain_id(42)
+                    .domain_id(domain.id())
                     .with_discovery_ports(spdp_multicast, sedp_unicast, user_unicast)
                     .with_seed_peers(&receiver_addr.to_string())
                     .build()

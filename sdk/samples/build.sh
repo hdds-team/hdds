@@ -42,14 +42,16 @@ show_help() {
     echo "  HDDS_ROOT=$HDDS_ROOT"
     echo ""
     echo "Prerequisites:"
-    echo "  1. Build HDDS first: cd $HDDS_ROOT && cargo build --release"
+    echo "  1. Build the C library alone: cd $HDDS_ROOT && cargo build --release -p hdds-c"
+    echo "     (a workspace-wide build links the ROS 2 layer into libhdds_c)"
     echo "  2. Run this script"
 }
 
 check_prerequisites() {
     if [ ! -f "$HDDS_LIB/libhdds_c.so" ]; then
         echo -e "${RED}Error: libhdds_c.so not found at $HDDS_LIB${NC}"
-        echo "Build HDDS first: cd $HDDS_ROOT && cargo build --release"
+        echo "Build the C library alone: cd $HDDS_ROOT && cargo build --release -p hdds-c"
+        echo "(a workspace-wide build links the ROS 2 layer into libhdds_c)"
         exit 1
     fi
 

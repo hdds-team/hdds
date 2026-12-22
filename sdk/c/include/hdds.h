@@ -74,6 +74,45 @@ typedef struct rosidl_message_type_support_t rosidl_message_type_support_t;
 #define HDDS_EXTENSIBILITY_MUTABLE 2
 
 /**
+ * Service family of an OOB reply: `related_guid` and `related_sn` are the
+ * identity of the request it answers.
+ */
+#define HDDS_SVC_FAMILY_OOB 1
+
+/**
+ * Service family of an IB16 sample: `ib16` holds the 16 prefix bytes (the
+ * instance id, then the sequence number).
+ */
+#define HDDS_SVC_FAMILY_IB16 2
+
+/**
+ * Service family of an OOB request: `related_guid` is the client's reply
+ * reader; the identity SN goes out UNKNOWN and the DATA sequence number is
+ * the request's sequence number.
+ */
+#define HDDS_SVC_FAMILY_OOB_REQUEST 3
+
+/**
+ * Bit of a service family mask: at least one matched reader is OOB.
+ */
+#define HDDS_SVC_MASK_OOB 1
+
+/**
+ * Bit of a service family mask: at least one matched reader is IB16.
+ */
+#define HDDS_SVC_MASK_IB16 2
+
+/**
+ * Bytes of an OOB service frame before its body: family, GUID, sequence number.
+ */
+#define HDDS_SVC_OOB_HEADER_BYTES 25
+
+/**
+ * Bytes of an IB16 service frame before its body: family, 16 prefix bytes.
+ */
+#define HDDS_SVC_IB16_HEADER_BYTES 17
+
+/**
  * `XCDR_DATA_REPRESENTATION` (DDS-XTypes v1.3 Sec.7.6.3.1.1): XCDR
  * encoding version 1.
  */
@@ -83,6 +122,13 @@ typedef struct rosidl_message_type_support_t rosidl_message_type_support_t;
  * `XCDR2_DATA_REPRESENTATION`: XCDR encoding version 2.
  */
 #define HDDS_XCDR2_DATA_REPRESENTATION 2
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Version of [`HddsRmwCppRuntime`]. Registration refuses any other value.
+ */
+#define HDDS_RMW_CPP_RUNTIME_ABI_VERSION 1
+#endif
 
 /**
  * Named DSCP values accepted by `hdds_config_set_dscp`.
@@ -605,6 +651,22 @@ typedef struct HddsWaitSet HddsWaitSet;
 typedef struct Option_HddsLocatorVisitor Option_HddsLocatorVisitor;
 
 typedef struct Option_HddsTopicVisitor Option_HddsTopicVisitor;
+
+/**
+ * RIHS type hash of a ROS 2 type support, as copied by the caller from the distribution's
+ * own `rosidl_type_hash_t`. Passed as a pointer that may be NULL when the distribution
+ * exposes no hash. The walker never reads the hash from the type support handle.
+ */
+typedef struct HddsRosTypeHash {
+  /**
+   * Hash version (`rosidl_type_hash_t::version`).
+   */
+  uint8_t VERSION;
+  /**
+   * Hash bytes (`rosidl_type_hash_t::value`), 32 bytes.
+   */
+  uint8_t VALUE[32];
+} HddsRosTypeHash;
 
 #if defined(HDDS_WITH_ROS2)
 typedef struct HddsRmwQosProfile {
@@ -1149,6 +1211,50 @@ typedef struct ParameterSequence {
 } ParameterSequence;
 #endif
 
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Table of C++ operations. All pointers are plain addresses of the generated
+ * accessors or of the C++ objects; the walker only forwards them.
+ */
+typedef struct HddsRmwCppRuntime {
+  /**
+   * Must be [`HDDS_RMW_CPP_RUNTIME_ABI_VERSION`].
+   */
+  uint32_t ABI_VERSION;
+  /**
+   * Calls the member's `resize_function` (C++ signature `void (*)(void *, size_t)`)
+   * on `field`. `false` when the resize threw.
+   */
+  bool (*SEQUENCE_RESIZE)(const void *resize, void *field, uintptr_t size);
+  /**
+   * Calls the member's `assign_function` (`void (*)(void *, size_t, const void *)`).
+   * `false` when the assignment threw.
+   */
+  bool (*MEMBER_ASSIGN)(const void *assign, void *field, uintptr_t index, const void *value);
+  /**
+   * Calls the member's `fetch_function` (`void (*)(const void *, size_t, void *)`).
+   * `false` when the copy threw.
+   */
+  bool (*MEMBER_FETCH)(const void *fetch, const void *field, uintptr_t index, void *value);
+  /**
+   * Reads a `std::string`: `*data` and `*len` receive its characters.
+   */
+  bool (*STRING_READ)(const void *string, const char **data, uintptr_t *len);
+  /**
+   * Assigns `len` characters to a `std::string`. `false` when it threw.
+   */
+  bool (*STRING_ASSIGN)(void *string, const char *data, uintptr_t len);
+  /**
+   * Reads a `std::u16string`.
+   */
+  bool (*U16STRING_READ)(const void *string, const uint16_t **data, uintptr_t *len);
+  /**
+   * Assigns `len` units to a `std::u16string`. `false` when it threw.
+   */
+  bool (*U16STRING_ASSIGN)(void *string, const uint16_t *data, uintptr_t len);
+} HddsRmwCppRuntime;
+#endif
+
 #if defined(HDDS_WITH_RPC)
 /**
  * Callback invoked sequentially on blocking workers, with borrowed request bytes.
@@ -1238,6 +1344,10 @@ typedef struct HddsDscpConfig {
   uint8_t METATRAFFIC;
 } HddsDscpConfig;
 
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
+
 /**
  * Create a new DDS Participant with default settings (UdpMulticast transport)
  *
@@ -1305,7 +1415,23 @@ const struct HddsGuardCondition *hdds_participant_graph_guard_condition(struct H
  * # Safety
  * - `participant` must be a valid handle from `hdds_participant_create`.
  * - `type_support` must be a valid `rosidl_message_type_support_t` pointer.
+ * - `type_hash` must be NULL or point to an `HddsRosTypeHash` copied from the distribution.
  * - `out_handle` must be a valid pointer to write the result.
+ */
+
+enum HddsError hdds_participant_register_type_support_with_hash(struct HddsParticipant *aParticipant,
+                                                                uint32_t aDistro,
+                                                                const rosidl_message_type_support_t *aTypeSupport,
+                                                                const struct HddsRosTypeHash *aTypeHash,
+                                                                const struct HddsTypeObject **aOutHandle);
+
+/**
+ * Register a ROS 2 type support with the participant, without a type hash.
+ *
+ * Equivalent to `hdds_participant_register_type_support_with_hash` with a NULL hash.
+ *
+ * # Safety
+ * Same requirements as `hdds_participant_register_type_support_with_hash`.
  */
 
 enum HddsError hdds_participant_register_type_support(struct HddsParticipant *aParticipant,
@@ -1495,6 +1621,36 @@ struct HddsDataWriter *hdds_writer_create_with_type(struct HddsParticipant *aPar
                                                     const struct HddsQoS *aQos);
 
 /**
+ * Create a ROS 2 service request or reply writer announcing `type_name`.
+ * Its samples are service frames (`hdds_writer_write_svc`), and it matches only
+ * the service framings this release reads. A type name is required: a service
+ * endpoint is matched by its type.
+ *
+ * # Safety
+ * - `participant` must be a valid pointer returned from `hdds_participant_create`
+ * - `topic_name` and `type_name` must be valid null-terminated C strings
+ * - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+ */
+
+struct HddsDataWriter *hdds_writer_create_service_with_type(struct HddsParticipant *aParticipant,
+                                                            const char *aTopicName,
+                                                            const char *aTypeName,
+                                                            const struct HddsQoS *aQos);
+
+/**
+ * Create a ROS 2 service request or reply reader announcing `type_name`. See
+ * `hdds_writer_create_service_with_type`.
+ *
+ * # Safety
+ * As `hdds_writer_create_service_with_type`.
+ */
+
+struct HddsDataReader *hdds_reader_create_service_with_type(struct HddsParticipant *aParticipant,
+                                                            const char *aTopicName,
+                                                            const char *aTypeName,
+                                                            const struct HddsQoS *aQos);
+
+/**
  * `hdds_writer_create_with_type`, for bodies of a type whose extensibility
  * is `extensibility` (`HDDS_EXTENSIBILITY_FINAL`, `_APPENDABLE` or
  * `_MUTABLE`).
@@ -1638,6 +1794,109 @@ enum HddsError hdds_reader_take_ex(struct HddsDataReader *aReader,
                                    uint16_t *aEncapsulationIdOut);
 
 /**
+ * Write one service sample. `family` is one of the `HDDS_SVC_FAMILY_*` codes.
+ *
+ * `family` is `HDDS_SVC_FAMILY_OOB` (a reply), `HDDS_SVC_FAMILY_OOB_REQUEST`
+ * (a request) or `HDDS_SVC_FAMILY_IB16`.
+ *
+ * `expected_families` (bit 1 = OOB, bit 2 = IB16): 0 means no check (replies).
+ * Otherwise the write is refused unless the writer's current family mask has
+ * at most one family and that family is in `expected_families`, so a client
+ * never sends a request to a mixed set of servers.
+ *
+ * `sn_out` may be NULL; when not, it receives the DATA sequence number the
+ * sample was written with (the request's SN, which the server echoes).
+ *
+ * # Safety
+ * `writer` must be a live writer handle; `related_guid` and `ib16` must point
+ * to 16 readable bytes; `data` must point to `len` readable bytes (or be
+ * NULL when `len` is 0); `sn_out` NULL or writable.
+ */
+
+enum HddsError hdds_writer_write_svc(struct HddsDataWriter *aWriter,
+                                     const void *aData,
+                                     uintptr_t aLen,
+                                     uint8_t aFamily,
+                                     uint8_t aExpectedFamilies,
+                                     const uint8_t *aRelatedGuid,
+                                     int64_t aRelatedSn,
+                                     const uint8_t *aIb16,
+                                     int64_t *aSnOut);
+
+/**
+ * Write one service request in the wire family the matched servers take. The
+ * core reads the family once, at this call, and writes in that family:
+ * `HDDS_SVC_FAMILY_IB16` (identity `ib16`) when the matched servers are IB16
+ * only, `HDDS_SVC_FAMILY_OOB_REQUEST` (reply reader `reply_reader`) otherwise,
+ * including when no server is matched. The family written is returned in
+ * `family_out`, and the DATA sequence number of the sample in `sn_out`. Servers
+ * of two wire families refuse the request (`HddsInvalidState`).
+ *
+ * # Safety
+ * `writer` must be a live writer handle; `data` must be valid for `len` bytes
+ * (NULL only when `len` is 0); `reply_reader` and `ib16` must each point to 16
+ * readable bytes; `sn_out` and `family_out` must be writable.
+ */
+
+enum HddsError hdds_writer_write_svc_request(struct HddsDataWriter *aWriter,
+                                             const void *aData,
+                                             uintptr_t aLen,
+                                             const uint8_t *aReplyReader,
+                                             const uint8_t *aIb16,
+                                             int64_t *aSnOut,
+                                             uint8_t *aFamilyOut);
+
+/**
+ * The current service family mask of a writer: `HDDS_SVC_MASK_OOB` (bit 1) when
+ * the matched readers include an OOB reader, `HDDS_SVC_MASK_IB16` (bit 2) when
+ * they include an IB16 reader. A reader of the writer's own participant or
+ * process counts as OOB. Zero when no matched reader of either family is known.
+ *
+ * # Safety
+ * `writer` must be a live writer handle; `out` must be writable.
+ */
+ enum HddsError hdds_writer_svc_family_mask(struct HddsDataWriter *aWriter, uint8_t *aOut);
+
+/**
+ * Take one service sample. Its BODY is copied to `data_out` (the framing is
+ * stripped); `family_out` receives the family (1 OOB, 2 IB16) or 0 when the
+ * sample is not a service frame (the caller drops it). For OOB,
+ * `related_guid_out` and `related_sn_out` receive the identity (for a request,
+ * the DATA sequence number); for IB16, `ib16_out` receives the prefix bytes.
+ * Buffer rules as `hdds_reader_take`: a body that does not fit is refused and
+ * stays in the reader; `len_out` then names the required size.
+ *
+ * # Safety
+ * Pointers must be valid for the sizes stated; `len_out` must be non-NULL.
+ */
+
+enum HddsError hdds_reader_take_svc(struct HddsDataReader *aReader,
+                                    void *aDataOut,
+                                    uintptr_t aMaxLen,
+                                    uintptr_t *aLenOut,
+                                    uint8_t *aFamilyOut,
+                                    uint8_t *aRelatedGuidOut,
+                                    int64_t *aRelatedSnOut,
+                                    uint8_t *aIb16Out);
+
+/**
+ * The GUID of a writer's endpoint (16 bytes, the request writer's own
+ * identity or the reply writer's).
+ *
+ * # Safety
+ * `writer` must be a live writer handle; `out` must be 16 writable bytes.
+ */
+ enum HddsError hdds_writer_guid(struct HddsDataWriter *aWriter, uint8_t *aOut);
+
+/**
+ * The GUID of a reader's endpoint (16 bytes).
+ *
+ * # Safety
+ * `reader` must be a live reader handle; `out` must be 16 writable bytes.
+ */
+ enum HddsError hdds_reader_guid(struct HddsDataReader *aReader, uint8_t *aOut);
+
+/**
  * Destroy a `DataReader`
  *
  * # Safety
@@ -1685,6 +1944,17 @@ enum HddsError hdds_reader_take_ex(struct HddsDataReader *aReader,
  * - `condition` must be a valid handle from `hdds_guard_condition_create`.
  */
  void hdds_guard_condition_set_trigger(const struct HddsGuardCondition *aCondition, bool aActive);
+
+/**
+ * Clear a guard condition's trigger and return the value it held, in one
+ * atomic exchange: a raise lands either before the exchange (and is returned)
+ * or after it (and stays for the next take), and when several callers take one
+ * raise, exactly one of them gets it.
+ *
+ * # Safety
+ * - `condition` must be a valid handle from `hdds_guard_condition_create`.
+ */
+ bool hdds_guard_condition_take_trigger(const struct HddsGuardCondition *aCondition);
 
 /**
  * Read a guard condition's current trigger value without modifying it.
@@ -1906,6 +2176,36 @@ enum HddsError hdds_rmw_context_create_reader_with_qos(struct HddsRmwContext *aC
 
 #if defined(HDDS_WITH_ROS2)
 /**
+ * `hdds_rmw_context_create_writer_with_qos` for a service request or reply
+ * writer (its samples are service frames).
+ *
+ * # Safety
+ * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_context_create_service_writer_with_qos(struct HddsRmwContext *aCtx,
+                                                               const char *aTopicName,
+                                                               const struct HddsQoS *aQos,
+                                                               struct HddsDataWriter **aOutWriter);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * `hdds_rmw_context_create_reader_with_qos` for a service request or reply
+ * reader.
+ *
+ * # Safety
+ * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_context_create_service_reader_with_qos(struct HddsRmwContext *aCtx,
+                                                               const char *aTopicName,
+                                                               const struct HddsQoS *aQos,
+                                                               struct HddsDataReader **aOutReader);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
  * Destroy a DataReader created via the rmw context.
  *
  * # Safety
@@ -1946,6 +2246,22 @@ enum HddsError hdds_rmw_context_create_writer_with_qos(struct HddsRmwContext *aC
  *
  * # Safety
  * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_context_bind_topic_type_with_hash(struct HddsRmwContext *aCtx,
+                                                          const char *aTopicName,
+                                                          const rosidl_message_type_support_t *aTypeSupport,
+                                                          const struct HddsRosTypeHash *aTypeHash);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Bind a topic to a type support, without a type hash.
+ *
+ * Equivalent to `hdds_rmw_context_bind_topic_type_with_hash` with a NULL hash.
+ *
+ * # Safety
+ * Same requirements as `hdds_rmw_context_bind_topic_type_with_hash`.
  */
 
 enum HddsError hdds_rmw_context_bind_topic_type(struct HddsRmwContext *aCtx,
@@ -1996,6 +2312,26 @@ enum HddsError hdds_rmw_context_unregister_node(struct HddsRmwContext *aCtx,
  * Caller must ensure all pointer arguments are valid or NULL.
  */
 
+enum HddsError hdds_rmw_context_register_publisher_endpoint_with_hash(struct HddsRmwContext *aCtx,
+                                                                      const char *aNodeName,
+                                                                      const char *aNodeNamespace,
+                                                                      const char *aTopicName,
+                                                                      const rosidl_message_type_support_t *aTypeSupport,
+                                                                      const struct HddsRosTypeHash *aTypeHash,
+                                                                      const uint8_t *aEndpointGid,
+                                                                      const struct HddsRmwQosProfile *aQosProfile);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Register a publisher endpoint, without a type hash.
+ *
+ * Equivalent to `hdds_rmw_context_register_publisher_endpoint_with_hash` with a NULL hash.
+ *
+ * # Safety
+ * Same requirements as `hdds_rmw_context_register_publisher_endpoint_with_hash`.
+ */
+
 enum HddsError hdds_rmw_context_register_publisher_endpoint(struct HddsRmwContext *aCtx,
                                                             const char *aNodeName,
                                                             const char *aNodeNamespace,
@@ -2024,6 +2360,26 @@ enum HddsError hdds_rmw_context_unregister_publisher_endpoint(struct HddsRmwCont
  *
  * # Safety
  * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_context_register_subscription_endpoint_with_hash(struct HddsRmwContext *aCtx,
+                                                                         const char *aNodeName,
+                                                                         const char *aNodeNamespace,
+                                                                         const char *aTopicName,
+                                                                         const rosidl_message_type_support_t *aTypeSupport,
+                                                                         const struct HddsRosTypeHash *aTypeHash,
+                                                                         const uint8_t *aEndpointGid,
+                                                                         const struct HddsRmwQosProfile *aQosProfile);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Register a subscription endpoint, without a type hash.
+ *
+ * Equivalent to `hdds_rmw_context_register_subscription_endpoint_with_hash` with a NULL hash.
+ *
+ * # Safety
+ * Same requirements as `hdds_rmw_context_register_subscription_endpoint_with_hash`.
  */
 
 enum HddsError hdds_rmw_context_register_subscription_endpoint(struct HddsRmwContext *aCtx,
@@ -2163,17 +2519,15 @@ enum HddsError hdds_rmw_context_publish_with_codec(struct HddsRmwContext *aCtx,
 
 #if defined(HDDS_WITH_ROS2)
 /**
- * Try to read from SHM ring buffer for a topic (inter-process fast path).
+ * Retired. The rmw layer no longer keeps a shared-memory ring: same-host
+ * delivery is done by the transport core. The symbol stays for ABI
+ * compatibility; it reports no sample.
  *
- * Returns OK with `*len_out > 0` if data was read from SHM.
- * Returns NOT_FOUND if no SHM data available (caller should fall back to RTPS).
- * Returns OUT_OF_MEMORY when the next SHM message is longer than `max_len`,
- * with its length in `*len_out`: nothing was consumed, so the caller grows
- * its buffer to that length and calls again. A caller that falls back to
- * RTPS instead leaves that message in the ring and gets OUT_OF_MEMORY again.
+ * Returns `HDDS_NOT_FOUND` and sets `*len_out` to 0 whenever the arguments
+ * are valid.
  *
  * # Safety
- * - `ctx` must be a valid `HddsRmwContext`
+ * - `ctx` must be a valid `HddsRmwContext` or NULL (NULL is rejected)
  * - `topic` must be a valid C string
  * - `data_out` must point to a buffer of at least `max_len` bytes
  * - `len_out` must be a valid pointer
@@ -2188,15 +2542,11 @@ enum HddsError hdds_rmw_context_shm_try_take(struct HddsRmwContext *aCtx,
 
 #if defined(HDDS_WITH_ROS2)
 /**
- * Consume the next SHM message of `topic` that is longer than `max_len`,
- * without copying it: the caller's buffer cannot hold it, so it is out of
- * contract for that caller and must not stay at the head of the ring.
- * Returns OK with `*len_out` set to its length when one was consumed, and
- * NOT_FOUND when no SHM message is longer than `max_len`. A message that fits
- * is never touched.
+ * Retired. See `hdds_rmw_context_shm_try_take`: no rmw-level ring exists, so
+ * nothing is ever consumed. Returns `HDDS_NOT_FOUND` and sets `*len_out` to 0.
  *
  * # Safety
- * - `ctx` must be a valid `HddsRmwContext`
+ * - `ctx` must be a valid `HddsRmwContext` or NULL (NULL is rejected)
  * - `topic` must be a valid C string
  * - `len_out` must be a valid pointer
  */
@@ -2209,12 +2559,10 @@ enum HddsError hdds_rmw_context_shm_skip_oversize(struct HddsRmwContext *aCtx,
 
 #if defined(HDDS_WITH_ROS2)
 /**
- * Check if SHM data is available for a topic (non-blocking).
- *
- * Returns `true` (1) if data is available, `false` (0) otherwise.
+ * Retired. See `hdds_rmw_context_shm_try_take`: always returns `false`.
  *
  * # Safety
- * - `ctx` must be a valid `HddsRmwContext`
+ * - `ctx` must be a valid `HddsRmwContext` or NULL
  * - `topic` must be a valid C string
  */
  bool hdds_rmw_context_shm_has_data(struct HddsRmwContext *aCtx, const char *aTopic);
@@ -2359,6 +2707,33 @@ enum HddsError hdds_rmw_waitset_detach_reader(struct HddsRmwWaitSet *aWaitset,
 
 #if defined(HDDS_WITH_ROS2)
 /**
+ * Attach a guard condition to one rmw waitset.
+ *
+ * Per-waitset counterpart of `hdds_rmw_context_attach_guard_condition`. The
+ * attachment stays until `hdds_rmw_waitset_detach_condition` is called with the
+ * returned key.
+ *
+ * # Safety
+ * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_waitset_attach_guard_condition(struct HddsRmwWaitSet *aWaitset,
+                                                       const struct HddsGuardCondition *aGuard,
+                                                       uint64_t *aOutKey);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Detach a condition from one rmw waitset by the key its attach returned.
+ *
+ * # Safety
+ * Caller must ensure all pointer arguments are valid or NULL.
+ */
+ enum HddsError hdds_rmw_waitset_detach_condition(struct HddsRmwWaitSet *aWaitset, uint64_t aKey);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
  * Wait on an rmw waitset and report triggered readers and guard state.
  *
  * # Safety
@@ -2371,6 +2746,29 @@ enum HddsError hdds_rmw_waitset_wait(struct HddsRmwWaitSet *aWaitset,
                                      uintptr_t aMaxReaders,
                                      uintptr_t *aOutLen,
                                      bool *aOutGuardTriggered);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Wait on an rmw waitset and report what it woke: the triggered readers, the
+ * graph guard, and the keys of the attached guard conditions this wait woke.
+ *
+ * A guard key the caller has no room for is not reported and its trigger is
+ * left as it is, so the next wait reports it again.
+ *
+ * # Safety
+ * Caller must ensure all pointer arguments are valid or NULL.
+ */
+
+enum HddsError hdds_rmw_waitset_wait_guards(struct HddsRmwWaitSet *aWaitset,
+                                            int64_t aTimeoutNs,
+                                            struct HddsDataReader **aOutReaders,
+                                            uintptr_t aMaxReaders,
+                                            uintptr_t *aOutLen,
+                                            bool *aOutGuardTriggered,
+                                            uint64_t *aOutGuardKeys,
+                                            uintptr_t aMaxGuardKeys,
+                                            uintptr_t *aOutGuardLen);
 #endif
 
 /**
@@ -2881,6 +3279,30 @@ enum HddsError hdds_type_builder_add_array_field(struct HddsTypeBuilder *aBuilde
  * - `builder` must be valid. After this call, `builder` is invalid.
  */
  struct HddsTypeDescriptor *hdds_type_builder_build(struct HddsTypeBuilder *aBuilder);
+
+/**
+ * Set the extensibility of the type being built: `kind` is
+ * one of the HDDS_EXTENSIBILITY_* codes (FINAL, APPENDABLE, MUTABLE). Additive:
+ * without a call the type is APPENDABLE, as before.
+ *
+ * # Safety
+ * - `builder` must be a valid, unconsumed builder.
+ */
+
+enum HddsError hdds_type_builder_set_extensibility(struct HddsTypeBuilder *aBuilder,
+                                                   uint32_t aKind);
+
+/**
+ * Mark a field already added to the builder as a @key member.
+ *
+ * The key is the members marked, in declaration order (the KeyHolder order).
+ * `name` must name a field added before this call, and each field is marked
+ * at most once. Additive: `hdds_type_builder_add_field` is unchanged.
+ *
+ * # Safety
+ * - `builder` must be a valid, unconsumed builder. `name` must be null-terminated.
+ */
+ enum HddsError hdds_type_builder_mark_key(struct HddsTypeBuilder *aBuilder, const char *aName);
 
 /**
  * Destroy a type builder without building.
@@ -3674,6 +4096,52 @@ struct HddsDataWriter *hdds_writer_create_keyed(struct HddsParticipant *aPartici
                                                 uint32_t aExtensibility);
 
 /**
+ * Create a keyed C reader (RTPS 2.5 Table 9.1 WITH_KEY), the reader side of
+ * [`hdds_writer_create_keyed`]. Its samples carry the wire key of the
+ * writer they come from; `hdds_reader_take` returns the body, as for a plain
+ * reader, and the listener functions work on it too.
+ *
+ * `type_name` NULL: the reader adopts the type name of its topic, as
+ * [`hdds_reader_create_with_qos`] does. Otherwise it announces that type.
+ * There is no extensibility argument: a reader decodes each sample by its
+ * encapsulation, and the extensibility belongs to the writer's encoding.
+ *
+ * # Safety
+ * - `participant` must be a valid pointer returned from `hdds_participant_create`
+ * - `topic_name` must be a valid null-terminated C string
+ * - `type_name` must be NULL or a valid null-terminated C string
+ * - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+ */
+
+struct HddsDataReader *hdds_reader_create_keyed(struct HddsParticipant *aParticipant,
+                                                const char *aTopicName,
+                                                const char *aTypeName,
+                                                const struct HddsQoS *aQos);
+
+/**
+ * Create a keyed C reader from a type description. The
+ * description must be a struct with @key members (`hdds_type_builder_mark_key`),
+ * and a key the hasher covers; otherwise the call returns NULL and logs why.
+ * `type_name` NULL: the reader announces the description's own name.
+ *
+ * This entry creates the reader, and the key extraction for samples without
+ * `PID_KEY_HASH` is attached below.
+ *
+ * # Safety
+ * - `participant` must be a valid pointer returned from `hdds_participant_create`
+ * - `topic_name` must be a valid null-terminated C string
+ * - `type_name` must be NULL or a valid null-terminated C string
+ * - `desc` must be a valid pointer returned by `hdds_type_builder_build`
+ * - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+ */
+
+struct HddsDataReader *hdds_reader_create_keyed_with_type(struct HddsParticipant *aParticipant,
+                                                          const char *aTopicName,
+                                                          const char *aTypeName,
+                                                          const struct HddsTypeDescriptor *aDesc,
+                                                          const struct HddsQoS *aQos);
+
+/**
  * Create a keyed serialized writer from a Publisher.
  * See [`hdds_writer_create_keyed`] for the serialization contract.
  *
@@ -4184,6 +4652,23 @@ struct HddsDataReader *hdds_subscriber_create_reader_with_type(struct HddsSubscr
                                                                const char *aTopicName,
                                                                const char *aTypeName,
                                                                const struct HddsQoS *aQos);
+
+/**
+ * Create a keyed C reader from a Subscriber: the subscriber
+ * counterpart of [`hdds_reader_create_keyed`], with the same type-name rule
+ * (`type_name` NULL: the reader adopts its topic's type name).
+ *
+ * # Safety
+ * - `subscriber` must be a valid handle from `hdds_subscriber_create`
+ * - `topic_name` must be a valid null-terminated C string
+ * - `type_name` must be NULL or a valid null-terminated C string
+ * - `qos` must be NULL or a valid `hdds_qos_*` handle
+ */
+
+struct HddsDataReader *hdds_subscriber_create_reader_keyed(struct HddsSubscriber *aSubscriber,
+                                                           const char *aTopicName,
+                                                           const char *aTypeName,
+                                                           const struct HddsQoS *aQos);
 
 /**
  * Create a default QoS profile (best-effort, volatile).
@@ -4843,6 +5328,27 @@ extern bool rcl_interfaces__msg__Parameter__Sequence__init(struct ParameterSeque
 
 #if defined(HDDS_WITH_ROS2)
 extern void rcl_interfaces__msg__Parameter__Sequence__fini(struct ParameterSequence *aSeq);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Registers the C++ table for the process.
+ *
+ * The first registration wins. Registering the same table again succeeds;
+ * a different table after one is stored fails with `HDDS_OPERATION_FAILED`.
+ *
+ * # Safety
+ * `table` must be NULL or point to a readable `HddsRmwCppRuntime` whose
+ * function pointers stay valid for the life of the process.
+ */
+ enum HddsError hdds_rmw_cpp_runtime_register(const struct HddsRmwCppRuntime *aTable);
+#endif
+
+#if defined(HDDS_WITH_ROS2)
+/**
+ * Whether a C++ table is registered for this process.
+ */
+ bool hdds_rmw_cpp_runtime_available(void);
 #endif
 
 #if defined(HDDS_WITH_ROS2)
@@ -6000,5 +6506,9 @@ enum HddsError hdds_config_set_security(struct HddsParticipantConfig *aConfig,
  * - After this call, `config` is invalid (consumed).
  */
  struct HddsParticipant *hdds_config_build(struct HddsParticipantConfig *aConfig);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
 
 #endif  /* HDDS_H */

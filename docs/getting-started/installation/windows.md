@@ -17,7 +17,7 @@ with the `x86_64-pc-windows-gnu` target and mingw-w64:
 rustup target add x86_64-pc-windows-gnu
 sudo apt install gcc-mingw-w64-x86-64     # Debian, Ubuntu
 
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 cargo build --release --target x86_64-pc-windows-gnu -p hdds-c
 ```
@@ -56,7 +56,7 @@ hdds = { path = "C:/path/to/hdds/crates/hdds" }
 Install the IDL code generator (separate repository):
 
 ```powershell
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen
 
 # Verify (2.0 or later for HDDS 1.5)

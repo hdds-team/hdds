@@ -25,7 +25,7 @@
  *    override what you need, then
  *    hdds::set_listener(reader, std::make_shared<MyListener>()).
  *    Every callback is installed (an override cannot be detected), so this
- *    listener consumes SAMPLE_REJECTED.
+ *    listener consumes SAMPLE_REJECTED and SAMPLE_LOST.
  *
  * Threading contract (the full one is in crates/hdds-c/src/listener.rs):
  * - Callbacks run on HDDS threads (router / discovery threads, or the
@@ -193,7 +193,8 @@ namespace hdds {
  * outlive the installation.
  *
  * on_liveliness_changed reports the matched writers alive and not alive.
- * on_sample_lost is never called yet (the core does not raise that status).
+ * on_sample_lost is called when the reader counts samples as lost, with the
+ * total count and the change since the last report.
  */
 class ReaderListener {
 public:
@@ -342,7 +343,7 @@ struct ReaderCallbacks {
     std::function<void(const SubscriptionMatchedStatus&)> on_subscription_matched;
     /** The matched writers alive and not alive (LIVELINESS_CHANGED). */
     std::function<void(const LivelinessChangedStatus&)> on_liveliness_changed;
-    /** Never called yet (the core does not raise SAMPLE_LOST). */
+    /** Samples counted as lost: the total and the change since the last report (SAMPLE_LOST). */
     std::function<void(const SampleLostStatus&)> on_sample_lost;
     std::function<void(const SampleRejectedStatus&)> on_sample_rejected;
     std::function<void(const DeadlineMissedStatus&)> on_deadline_missed;

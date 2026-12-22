@@ -79,6 +79,8 @@ mod publisher;
 pub mod qos;
 mod read_condition;
 mod reader;
+#[doc(hidden)]
+pub mod service_frame;
 pub(crate) use reader::GroupArrivalScope;
 mod subscriber;
 mod topic;
@@ -579,6 +581,16 @@ pub trait DDS: Sized + Send + Sync + 'static {
     #[must_use]
     fn has_key() -> bool {
         false
+    }
+
+    /// Bytes a sample carries in retained storage ahead of its encoded body,
+    /// for a type that keeps its wire key there: such a type's `encode` writes
+    /// the header, its `decode` reads it, and its stored form is not the raw
+    /// wire form. Zero for every type that does not (static dispatch: the
+    /// zero case compiles to the code it had before this method existed).
+    #[must_use]
+    fn key_header_len() -> usize {
+        0
     }
 
     /// Write this sample's KeyHolder object (RTPS 2.5 9.6.4.8 steps 1 to 4)

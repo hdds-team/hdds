@@ -168,12 +168,12 @@ impl ReaderProxyRegistry {
     /// # Arguments
     /// - `writer_guid`: 16-byte GUID (guid_prefix + entity_id)
     /// - `seq`: Sequence number from DATA submessage
-    pub fn on_data(&self, writer_guid: [u8; 16], seq: i64) {
+    pub fn on_data(&self, writer_guid: [u8; 16], seq: i64) -> bool {
         self.proxies
             .entry(writer_guid)
             .or_insert_with(|| WriterEntry::new(writer_guid))
             .reader(UNNAMED_READER)
-            .on_data(seq);
+            .on_data(seq)
     }
 
     /// Record a writer-declared GAP so the ACKNACK base advances past purged
@@ -359,24 +359,76 @@ impl ReaderProxyRegistry {
         });
     }
 
+    /// The receipt of `seq` from `writer` for the pair (writer, reader), taken only when
+    /// the pair has a proxy now: `None` when it has none, so no receipt is kept unmatched
+    /// for a pair that is not matched. Verdict and receipt are one call under the entry lock.
+    pub(crate) fn on_data_matched(
+        &self,
+        writer: &[u8; 16],
+        reader: &[u8; 16],
+        seq: i64,
+    ) -> Option<bool> {
+        let mut entry = self.proxies.get_mut(writer)?;
+        let proxy = entry.readers.get_mut(reader)?;
+        Some(proxy.on_data(seq))
+    }
+
+    /// Tests only: the pair's proxy, held aside, so the next receipts of the pair
+    /// take the unmatched path.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn detach_pair_for_tests(
+        &self,
+        writer: &[u8; 16],
+        reader: &[u8; 16],
+    ) -> Option<ReliableReaderProxy> {
+        self.proxies.get_mut(writer)?.readers.remove(reader)
+    }
+
+    /// Tests only: a proxy held aside by `detach_pair_for_tests`, put back.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reattach_pair_for_tests(
+        &self,
+        writer: &[u8; 16],
+        reader: [u8; 16],
+        proxy: ReliableReaderProxy,
+    ) {
+        self.proxies
+            .entry(*writer)
+            .or_insert_with(|| WriterEntry::new(*writer))
+            .readers
+            .insert(reader, proxy);
+    }
+
+    /// Tests only: the number of receipts kept unmatched, over all writers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn unmatched_receipts_for_tests(&self) -> usize {
+        self.unmatched_receipts
+            .iter()
+            .map(|entry| entry.value().values().map(|seqs| seqs.len()).sum::<usize>())
+            .sum()
+    }
+
     /// Record that `reader` received DATA `seq` from `writer_guid`. A DATA
     /// from a writer the reader is not matched with creates no proxy: no
     /// HEARTBEAT of that writer is answered and no fragment of it is
     /// requested in the reader's name. It is kept, bounded, for the proxy the
     /// match creates (`match_writer`), and dropped if the pair unmatches or
     /// the reader goes first.
-    pub(crate) fn on_data_for(&self, writer_guid: &[u8; 16], reader: &[u8; 16], seq: i64) {
+    /// `true` when the receipt is recorded: by the proxy, or kept unmatched
+    /// within its bound (`false` when the bound drops it).
+    pub(crate) fn on_data_for(&self, writer_guid: &[u8; 16], reader: &[u8; 16], seq: i64) -> bool {
         if let Some(mut entry) = self.proxies.get_mut(writer_guid) {
             if let Some(proxy) = entry.readers.get_mut(reader) {
-                proxy.on_data(seq);
-                return;
+                return proxy.on_data(seq);
             }
         }
         let mut by_reader = self.unmatched_receipts.entry(*writer_guid).or_default();
         let received = by_reader.entry(*reader).or_default();
-        if received.len() < MAX_UNMATCHED_RECEIPTS {
+        let recorded = received.contains(&seq) || received.len() < MAX_UNMATCHED_RECEIPTS;
+        if recorded {
             received.insert(seq);
         }
+        recorded
     }
 
     /// Drop what `reader` received from `writer_guid` before a match.
@@ -583,6 +635,25 @@ pub(crate) struct ReaderAckCredit {
 }
 
 impl ReaderAckCredit {
+    /// Tests only: the pair's proxy held aside; see `detach_pair_for_tests`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn detach_for_tests(&self, writer: &[u8; 16]) -> Option<ReliableReaderProxy> {
+        self.registry.detach_pair_for_tests(writer, &self.reader)
+    }
+
+    /// Tests only: the proxy held aside, put back.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reattach_for_tests(&self, writer: &[u8; 16], proxy: ReliableReaderProxy) {
+        self.registry
+            .reattach_pair_for_tests(writer, self.reader, proxy);
+    }
+
+    /// Tests only: the receipts kept unmatched.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn unmatched_count_for_tests(&self) -> usize {
+        self.registry.unmatched_receipts_for_tests()
+    }
+
     pub(crate) fn new(registry: ReaderProxyRegistry, reader: [u8; 16]) -> Self {
         Self {
             registry,
@@ -594,8 +665,15 @@ impl ReaderAckCredit {
 
     /// This reader received DATA `seq` from `writer_guid` (a duplicate
     /// included: it was received all the same).
-    pub(crate) fn on_data(&self, writer_guid: [u8; 16], seq: i64) {
-        self.registry.on_data_for(&writer_guid, &self.reader, seq);
+    pub(crate) fn on_data(&self, writer_guid: [u8; 16], seq: i64) -> bool {
+        self.registry.on_data_for(&writer_guid, &self.reader, seq)
+    }
+
+    /// The receipt of `seq` from `writer_guid` if the pair has a proxy now, taken under the
+    /// registry entry lock (`ReaderProxyRegistry::on_data_matched`); `None` when it is not matched.
+    pub(crate) fn on_data_matched(&self, writer_guid: [u8; 16], seq: i64) -> Option<bool> {
+        self.registry
+            .on_data_matched(&writer_guid, &self.reader, seq)
     }
 
     /// The highest sequence of `writer_guid` below which this reader awaits

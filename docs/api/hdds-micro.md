@@ -256,7 +256,7 @@ let back = Temperature::decode(&mut decoder)?;
 ```
 
 `hddsgen` is installed from the generator repository
-(`git clone https://git.hdds.io/hdds/hdds_gen.git`, then
+(`git clone https://github.com/hdds-team/hdds_gen.git`, then
 `cargo install --path hdds_gen`); the `hddsgen` release on crates.io stops at
 1.0.12. See the [hddsgen CLI reference](../tools/hdds-gen/cli-reference.md).
 

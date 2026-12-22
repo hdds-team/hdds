@@ -111,12 +111,9 @@ fn members_of(
 
 fn type_support_for(members: &JazzyMessageMembers) -> rosidl_message_type_support_t {
     rosidl_message_type_support_t {
-        typesupport_identifier: std::ptr::null(),
+        typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
         data: std::ptr::from_ref(members).cast(),
         func: None,
-        get_type_hash_func: None,
-        get_type_description_func: None,
-        get_type_description_sources_func: None,
     }
 }
 
@@ -396,35 +393,34 @@ fn ros_rihs01_is_preserved_for_keys_and_nested_collections() {
         version: 1,
         value: [0xa5; 32],
     };
-    unsafe extern "C" fn hash(
-        _: *const rosidl_message_type_support_t,
-    ) -> *const rosidl_type_hash_t {
-        &RIHS01
-    }
     let ns = CString::new("test_msgs__msg").expect("namespace");
     let name = CString::new("Inner").expect("name");
     let inner_member = leaf_member(ROS_TYPE_INT32, true);
     let inner_members = members_of(&inner_member, &ns, &name);
-    let mut inner_ts = type_support_for(&inner_members);
-    inner_ts.get_type_hash_func = Some(hash);
+    let inner_ts = type_support_for(&inner_members);
     let mut member = leaf_member(ROS_TYPE_MESSAGE, true);
     member.members_ = &inner_ts;
     member.is_array_ = true;
     let outer_name = CString::new("Outer").expect("name");
     let members = members_of(&member, &ns, &outer_name);
-    let mut ts = type_support_for(&members);
-    ts.get_type_hash_func = Some(hash);
+    let ts = type_support_for(&members);
+    // The hash is handed in by the caller (the C side reads it from the distribution's
+    // headers); the walker never reads it from the handle.
     for ts in [&inner_ts, &ts] {
-        let handle =
-            unsafe { TypeObjectBuilder::from_ros_type_support(Distro::Jazzy, ts) }.expect("type");
+        let handle = unsafe {
+            TypeObjectBuilder::from_ros_type_support_with_hash(Distro::Jazzy, ts, Some(&RIHS01))
+        }
+        .expect("type");
         assert_eq!(handle.ros_hash_version, 1);
         assert_eq!(*handle.ros_hash, RIHS01.value);
     }
 }
 
-/// The foreign corpus declares @final struct InnerL { long x; }. Feeding
-/// the same declaration through ROS introspection must reproduce both of
-/// Cyclone DDS 0.11 idlc's TypeObjects, including their independent hashes.
+/// The foreign corpus declares @final struct InnerL { long x; }. Fed through
+/// ROS introspection with an empty namespace, it is the ROS 2 DDS type
+/// `dds_::InnerL_`, and must reproduce both of Cyclone DDS 0.11 idlc's
+/// TypeObjects for `module dds_ { @final struct InnerL_ { long x; }; }`,
+/// including their independent hashes.
 #[test]
 fn ros_builder_matches_cyclone_complete_and_minimal_oracle() {
     use hdds::xtypes::{EquivalenceHash, TypeIdentifier};
@@ -455,16 +451,16 @@ fn ros_builder_matches_cyclone_complete_and_minimal_oracle() {
     let ts = type_support_for(&members);
     let handle =
         unsafe { TypeObjectBuilder::from_ros_type_support(Distro::Jazzy, &ts) }.expect("type");
-    let oracle = include_str!("golden/typeobject/cyclone-0.11-typeobjects.txt");
+    let oracle = include_str!("golden/typeobject/cyclone-0.11-ros-typeobjects.txt");
     for (kind, actual_id, actual_wire) in [
         ("C", &handle.type_id_complete, wire(0xf2, &handle.complete)),
         ("M", &handle.type_id_minimal, wire(0xf1, &handle.minimal)),
     ] {
-        let prefix = format!("InnerL {kind} ");
+        let prefix = format!("dds_::InnerL_ {kind} ");
         let row: Vec<_> = oracle
             .lines()
             .find(|row| row.starts_with(&prefix))
-            .expect("Cyclone InnerL fixture")
+            .expect("Cyclone dds_::InnerL_ fixture")
             .split_whitespace()
             .collect();
         assert_eq!(actual_wire, unhex(row[3]), "{kind} XCDR2 bytes");

@@ -256,7 +256,7 @@ generate the TypeScript module with `hddsgen` 2.0 or later. It is installed from
 its own repository (see [Installing hdds_gen](../tools/hdds-gen/installation.md)):
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen     # installs `hddsgen` into ~/.cargo/bin
 
 hddsgen gen typescript temperature.idl -o temperature.ts

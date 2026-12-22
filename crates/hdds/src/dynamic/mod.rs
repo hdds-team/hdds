@@ -67,8 +67,9 @@ pub use type_descriptor::{
 pub use value::DynamicValue;
 pub use xtypes_bridge::{
     complete_type_object_minimal_hash, type_descriptor_from_xtypes,
-    type_descriptor_from_xtypes_with_registry, type_descriptor_to_xtypes,
-    type_descriptor_to_xtypes_complete, HashMapTypeRegistry, TypeRegistry,
+    type_descriptor_from_xtypes_checked, type_descriptor_from_xtypes_with_registry,
+    type_descriptor_to_xtypes, type_descriptor_to_xtypes_complete, HashMapTypeRegistry,
+    TypeRegistry,
 };
 
 #[cfg(feature = "xtypes")]
@@ -80,6 +81,7 @@ pub use xtypes_bridge::{collect_nested_type_objects, complete_type_object_with_c
 pub(crate) use xtypes_bridge::complete_to_minimal_type_object;
 #[cfg(feature = "xtypes-structural-assignability")]
 pub(crate) use xtypes_bridge::complete_to_minimal_with_dependencies;
+pub(crate) use xtypes_bridge::{array_element_count, bitmask_holder_width};
 
 #[cfg(target_os = "windows")]
 pub const LONG_DOUBLE_SIZE: usize = 8;

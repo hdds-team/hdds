@@ -20,7 +20,49 @@
 #                 topic (proof SEDP crossed the bridge); records two case
 #                 names, graph_topics and graph_nodes
 #   rclcpp        demo_nodes_cpp talker -> rclpy listener (C++ message path)
+#   rclcpp_renamed, rclcpp_to_rclpy_renamed, rclpy_to_rclcpp_renamed
+#                 the same talker/listener pairs on /gate_renamed. rmw_hdds
+#                 picks its codec from the message type, not the topic name.
+#                 The renamed pair exercises the topic path under another name.
+#   rclcpp_float32_on_chatter
+#                 demo_nodes_cpp content_filtering publisher -> subscriber, a
+#                 Float32 on /chatter. The subscriber must survive its window
+#                 and print values the publisher logged
+#   rclcpp_message_content, rclcpp_to_rclpy_content
+#                 fixed JointState, DiagnosticArray and ParameterValue
+#                 instances, compared field by field: C++ -> C++ and C++ -> rclpy
+#   sigint_listener  (no peer) a talker runs and stops, then SIGINT to the listener
+#                 alone: it must exit with code 0 within 3 s
+#   sigint_server    (no peer) an add_two_ints client makes one call and exits, then
+#                 SIGINT to the idle server alone: it must exit with code 0 within 3 s
+#   serialize_identity  (no peer) the same messages through the C and the C++
+#                 type support must serialize to the same bytes
 #   service       add_two_ints server + `ros2 service call` across containers
+#   service_rclpy_to_rclcpp   add_two_ints served by rclcpp, called by rclpy (`ros2 service call`)
+#   service_rclcpp_to_rclpy   add_two_ints served by rclpy, called by rclcpp
+#   service_two_clients_a_first, service_two_clients_b_first
+#                 two rclcpp clients in ONE process call one hdds server with
+#                 interleaved bursts of four calls each, the first client first
+#                 (or second). Every answer must be the sum of its own arguments,
+#                 and the server must execute every call exactly once
+#   service_same_process_hdds
+#                 one node holds the server and the client of one service
+#                 (no peer): the server must run exactly once, with (7,-3),
+#                 and the client must get 4
+#   service_same_container_hdds
+#                 an add_two_ints server and its clients in ONE container, every
+#                 transport at its default (the same-host path): five rclcpp
+#                 calls and a run of rclpy calls, every one answered with 5
+#   send_request_no_server_hdds
+#   service_undeserializable_request_hdds
+#                 an undecodable request under a valid identity is refused; the server goes on
+#                 one request to a service nobody serves (no peer): the send
+#                 must return RMW_RET_OK in under 100 ms
+#   cpp_take_refuses_short_body
+#                 a C++ subscriber must never deliver a body the walker refuses: a
+#                 short SolidPrimitive (a definition without the polygon member)
+#                 is sent between complete ones; the take fails and the
+#                 subscriber delivers only the complete samples
 #   security_enforce    ROS_SECURITY_STRATEGY=Enforce must REFUSE to start
 #   security_permissive ... and Permissive must still start
 #   domain_env    HDDS_DOMAIN_ID must beat ROS_DOMAIN_ID
@@ -35,7 +77,9 @@
 # same host; the tree is bind-mounted read only; the build volume is
 # mounted read only.
 #
-# Exit code = number of failed cases (0 = all passed), or 77 for SKIP.
+# Exit code: 0 every case passed, 1 at least one FAIL, 2 usage or internal
+# error, 77 SKIP. The number of failed cases is in the summary line and in
+# result.json; it is not the exit status.
 set -uo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -45,12 +89,22 @@ DISTRO=""
 # The full expected set, in one place. `graph` records TWO case names
 # (graph_topics, graph_nodes); both are accepted as selectors so the names in
 # the results table are the names you can ask for.
-ALL_CASES=(reader_first writer_first writer_first_peers cli graph rclcpp service
-           security_enforce security_permissive domain_env rust_log take_sequence)
+ALL_CASES=(reader_first writer_first writer_first_peers cli graph rclcpp
+           rclcpp_renamed rclcpp_to_rclpy_renamed rclpy_to_rclcpp_renamed
+           rclcpp_float32_on_chatter rclcpp_message_content rclcpp_to_rclpy_content
+           service service_rclpy_to_rclcpp service_rclcpp_to_rclpy service_counts
+           service_two_clients_a_first service_two_clients_b_first
+           cpp_take_refuses_short_body
+           security_enforce security_permissive domain_env rust_log
+           take_sequence serialize_identity
+           service_same_process_hdds service_same_container_hdds send_request_no_server_hdds
+           service_undeserializable_request_hdds
+           sigint_listener sigint_server)
 CASE_ALIASES=(graph_topics graph_nodes)
 CASES=$(IFS=,; echo "${ALL_CASES[*]}")
 SETTLE=5           # seconds the first side gets before the second starts
 WINDOW=25          # seconds the second side runs
+COUNT_WINDOW=30   # seconds the service_counts observer samples for
 MIN_SAMPLES=5      # a case passes on at least this many received samples
 EVIDENCE_DIR="${HDDS_ROS2_EVIDENCE_DIR:-}"
 
@@ -61,9 +115,17 @@ Usage: scripts/ros2/gate-ros2-pubsub.sh --distro {humble|iron|jazzy} [options]
 Options:
   --distro NAME      ROS 2 distro (required)
   --cases LIST       comma-separated subset of reader_first,writer_first,
-                     writer_first_peers,cli,graph,rclcpp,service,
-                     security_enforce,security_permissive,domain_env,rust_log,
-                     take_sequence
+                     writer_first_peers,cli,graph,rclcpp,rclcpp_renamed,
+                     rclcpp_to_rclpy_renamed,rclpy_to_rclcpp_renamed,
+                     rclcpp_float32_on_chatter,rclcpp_message_content,
+                     rclcpp_to_rclpy_content,service,service_rclpy_to_rclcpp,
+                     service_rclcpp_to_rclpy,service_counts,service_two_clients_a_first,
+                     service_two_clients_b_first,cpp_take_refuses_short_body,
+                     security_enforce,
+                     security_permissive,domain_env,rust_log,take_sequence,
+                     serialize_identity,sigint_listener,sigint_server,service_same_process_hdds,
+                     service_same_container_hdds,
+                     send_request_no_server_hdds, service_undeserializable_request_hdds
                      (graph_topics and graph_nodes are accepted for graph)
   --settle SECONDS   how long the first side runs alone (default 5)
   --window SECONDS   how long the second side runs (default 25)
@@ -125,6 +187,21 @@ if ! docker volume inspect "$VOLUME" >/dev/null 2>&1; then
     exit "$SKIP_CODE"
 fi
 
+# Refuse to run on a build volume built from another tree, as the cross-RMW gate
+# does (gate-ros2-xrmw.sh check_tree_identity). Without it a probe built from an
+# older source ran here unnoticed (service_undeserializable_request_hdds).
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+TREE_IDENTITY=$("$HERE/tree-identity.sh") || {
+    echo "error: could not compute the tree identity (see above)" >&2
+    exit 2
+}
+recorded=$(docker run --rm --network none -v "${VOLUME}:/build:ro" "$IMAGE" \
+    cat /build/tree-identity 2>/dev/null) || recorded=""
+if [[ "$recorded" != "$TREE_IDENTITY" ]]; then
+    echo "refusing to run: build volume ${VOLUME} was built from [${recorded:-no identity recorded}], this tree is [${TREE_IDENTITY}]; rebuild with scripts/ros2/gate-ros2-build.sh --distro ${DISTRO}" >&2
+    exit 2
+fi
+
 if [[ -z "$EVIDENCE_DIR" ]]; then
     EVIDENCE_DIR=$(mktemp -d -t hdds-ros2-gate-XXXXXX)
 fi
@@ -166,6 +243,7 @@ SUBNET_OCTET=$(( ($$ % 200) + 30 ))
 SUBNET="172.31.${SUBNET_OCTET}.0/24"
 IP_A="172.31.${SUBNET_OCTET}.10"
 IP_B="172.31.${SUBNET_OCTET}.11"
+IP_C="172.31.${SUBNET_OCTET}.12"
 METATRAFFIC_PORT=$(( 7400 + 250 * ROS_DOMAIN + 10 ))   # RTPS: PB + DG*domain + d1 + PG*0
 
 docker network rm "$NET" >/dev/null 2>&1
@@ -234,12 +312,16 @@ selected() {
 }
 
 # ---------------------------------------------------------------------------
-# A pub/sub case: <name> <first-role> <second-role> <grep pattern> <which side
-# is measured: first|second>
+# pair_run <name> <first-role> <second-role> [peers]
+# Starts the two sides (the second one SETTLE seconds later), waits for the
+# second side's window to end, and leaves the logs in ${LOG_DIR}/<name>-a.log
+# (first side) and ${LOG_DIR}/<name>-b.log (second side). PAIR_B_EXIT is the
+# second container's exit code: 137 is our own `timeout -s KILL`; any other
+# value means the process ended on its own (ros2 run reports a child killed by
+# SIGSEGV with a status of its own, not 139).
 # ---------------------------------------------------------------------------
-pubsub_case() {
-    local name="$1" first_role="$2" second_role="$3" pattern="$4" measured="$5"
-    local use_peers="${6:-no}"
+pair_run() {
+    local name="$1" first_role="$2" second_role="$3" use_peers="${4:-no}"
     local first="hdds-${DISTRO}-${name}-a-$$" second="hdds-${DISTRO}-${name}-b-$$"
     local total=$((SETTLE + WINDOW + 10))
     local peer_a="" peer_b=""
@@ -255,9 +337,27 @@ pubsub_case() {
     CASE_EXTRA_ENV="$saved_extra_env"
     sleep $((WINDOW + 2))
 
+    docker wait "$second" >/dev/null 2>&1 || true
+    PAIR_B_EXIT=$(docker inspect -f '{{.State.ExitCode}}' "$second" 2>/dev/null || echo 255)
     docker logs "$first"  > "${LOG_DIR}/${name}-a.log" 2>&1 || true
     docker logs "$second" > "${LOG_DIR}/${name}-b.log" 2>&1 || true
     stop_side "$first"; stop_side "$second"
+}
+
+# The second side ran to the end of its window, i.e. it was stopped by our
+# timeout and was not killed by anything else.
+second_ran_window() {
+    [[ "$PAIR_B_EXIT" == 137 || "$PAIR_B_EXIT" == 124 ]]
+}
+
+# ---------------------------------------------------------------------------
+# A pub/sub case: <name> <first-role> <second-role> <grep pattern> <which side
+# is measured: first|second> [peers]
+# ---------------------------------------------------------------------------
+pubsub_case() {
+    local name="$1" first_role="$2" second_role="$3" pattern="$4" measured="$5"
+    local use_peers="${6:-no}"
+    pair_run "$name" "$first_role" "$second_role" "$use_peers"
 
     local measured_log="${LOG_DIR}/${name}-b.log"
     [[ "$measured" == "first" ]] && measured_log="${LOG_DIR}/${name}-a.log"
@@ -269,6 +369,52 @@ pubsub_case() {
         record "$name" PASS "${got} samples received (>= ${MIN_SAMPLES}) in ${WINDOW}s"
     else
         record "$name" FAIL "${got} samples received (< ${MIN_SAMPLES}) in ${WINDOW}s; see ${measured_log}"
+    fi
+}
+
+# A value counts as a sample only when the publisher logged the same value. Both
+# logs print %f; the comparison is numeric, after the same %.6f normalisation.
+read -r -d '' FLOAT_MATCH_AWK <<'AWK' || true
+FILENAME == ARGV[1] {
+    if (index($0, "Publishing: ") > 0) {
+        s = substr($0, index($0, "Publishing: ") + 12)
+        sub(/^'/, "", s)
+        sub(/'.*/, "", s)
+        published[sprintf("%.6f", s + 0)] = 1
+    }
+    next
+}
+index($0, "temperature data: [") > 0 {
+    s = substr($0, index($0, "temperature data: [") + 19)
+    sub(/\].*/, "", s)
+    received++
+    if (sprintf("%.6f", s + 0) in published) {
+        matched++
+    }
+}
+END { print matched + 0, received + 0 }
+AWK
+
+# ---------------------------------------------------------------------------
+# A content case: the publisher's fixed messages, compared field by field by the
+# subscriber on the other side. Passes when every type reports CONTENT OK at
+# least once and no type reports MISMATCH.
+# content_case <name> <publisher-role> <subscriber-role>
+# ---------------------------------------------------------------------------
+content_case() {
+    local name="$1" pub_role="$2" sub_role="$3"
+    pair_run "$name" "$pub_role" "$sub_role"
+    local log="${LOG_DIR}/${name}-b.log" type_name missing="" mismatched=""
+    for type_name in JointState DiagnosticArray ParameterValue; do
+        grep -q -- "CONTENT ${type_name} OK" "$log" || missing="${missing} ${type_name}"
+        if grep -q -- "CONTENT ${type_name} MISMATCH" "$log"; then
+            mismatched="${mismatched} ${type_name}"
+        fi
+    done
+    if [[ -z "$missing" && -z "$mismatched" ]] && second_ran_window; then
+        record "$name" PASS "all three types match field by field (subscriber ran its ${WINDOW}s window)"
+    else
+        record "$name" FAIL "no OK for:${missing:- none}; MISMATCH for:${mismatched:- none}; subscriber exit ${PAIR_B_EXIT}; see ${log}"
     fi
 }
 
@@ -299,6 +445,50 @@ if selected rclcpp; then
     # C++ publisher, Python subscriber: proves the rclcpp message path puts the
     # same CDR on the wire the rclpy path reads.
     pubsub_case rclcpp listener_py talker_cpp "I heard" first
+fi
+
+# The renamed cases move the demo talker and listener off /chatter. Both sides
+# are remapped through GATE_TOPIC, the same variable the xrmw gate uses.
+if selected rclcpp_renamed; then
+    CASE_EXTRA_ENV="GATE_TOPIC=/gate_renamed"
+    pubsub_case rclcpp_renamed talker_cpp listener_cpp "I heard" second
+    CASE_EXTRA_ENV=""
+fi
+
+if selected rclcpp_to_rclpy_renamed; then
+    CASE_EXTRA_ENV="GATE_TOPIC=/gate_renamed"
+    pubsub_case rclcpp_to_rclpy_renamed talker_cpp listener_py "I heard" second
+    CASE_EXTRA_ENV=""
+fi
+
+if selected rclpy_to_rclcpp_renamed; then
+    CASE_EXTRA_ENV="GATE_TOPIC=/gate_renamed"
+    pubsub_case rclpy_to_rclcpp_renamed talker_py listener_cpp "I heard" second
+    CASE_EXTRA_ENV=""
+fi
+
+if selected rclcpp_float32_on_chatter; then
+    # The C++ Float32 case that killed the C++ subscriber with SIGSEGV while the
+    # topic was named chatter. Two things must hold: the subscriber survives its
+    # window, and the values it prints are values the publisher logged. A line
+    # that parses as a number but was never published is not a sample.
+    pair_run rclcpp_float32_on_chatter content_filtering_publisher content_filtering_subscriber
+    float_pub_log="${LOG_DIR}/rclcpp_float32_on_chatter-a.log"
+    float_sub_log="${LOG_DIR}/rclcpp_float32_on_chatter-b.log"
+    read -r float_matched float_received <<< "$(awk "$FLOAT_MATCH_AWK" "$float_pub_log" "$float_sub_log")"
+    if second_ran_window && (( float_matched >= MIN_SAMPLES )); then
+        record rclcpp_float32_on_chatter PASS "${float_matched} of ${float_received} received values were logged by the publisher (>= ${MIN_SAMPLES}); subscriber ran its ${WINDOW}s window"
+    else
+        record rclcpp_float32_on_chatter FAIL "${float_matched} of ${float_received} received values were logged by the publisher (need >= ${MIN_SAMPLES}); subscriber exit ${PAIR_B_EXIT} (137 = its window ended, anything else ended early); see ${float_sub_log}"
+    fi
+fi
+
+if selected rclcpp_message_content; then
+    content_case rclcpp_message_content content_pub_cpp content_sub_cpp
+fi
+
+if selected rclcpp_to_rclpy_content; then
+    content_case rclcpp_to_rclpy_content content_pub_cpp content_sub_py
 fi
 
 if selected graph; then
@@ -339,6 +529,113 @@ if selected service; then
         record service PASS "add_two_ints(2,3) answered 5 across containers"
     else
         record service FAIL "no answer from add_two_ints across containers; see ${LOG_DIR}/service-b.log"
+    fi
+fi
+
+# service_case <name> <server role> <client role> <grep pattern>
+# The client's log must show the pattern: that is the answer 5 crossing the bridge.
+service_case() {
+    local name="$1" server_role="$2" client_role="$3" pattern="$4"
+    local first="hdds-${DISTRO}-${name}-a-$$" second="hdds-${DISTRO}-${name}-b-$$"
+    start_side "$first" "$server_role" $((SETTLE + 40)) "$IP_A" "$IP_B"
+    sleep "$SETTLE"
+    start_side "$second" "$client_role" 35 "$IP_B" "$IP_A"
+    sleep 37
+    docker logs "$second" > "${LOG_DIR}/${name}-b.log" 2>&1 || true
+    docker logs "$first"  > "${LOG_DIR}/${name}-a.log" 2>&1 || true
+    stop_side "$first"; stop_side "$second"
+    if grep -q -- "$pattern" "${LOG_DIR}/${name}-b.log"; then
+        record "$name" PASS "add_two_ints(2,3) answered 5 across containers (${server_role} -> ${client_role})"
+    else
+        record "$name" FAIL "no answer (/${pattern}/) from add_two_ints across containers; server ${server_role}, client ${client_role}; see ${LOG_DIR}/${name}-b.log"
+    fi
+}
+
+if selected service_rclpy_to_rclcpp; then
+    service_case service_rclpy_to_rclcpp service_server_cpp service_call 'sum=5'
+fi
+
+if selected service_rclcpp_to_rclpy; then
+    service_case service_rclcpp_to_rclpy service_server service_client_cpp 'Result of add_two_ints: 5'
+fi
+
+# service_two_clients <name> <client-role>: the server is the hdds oracle
+# (add_two_oracle_server) and the client role runs two clients in one process
+# (two_clients_probe.cpp). The server log must show eight executions and the
+# client log eight answers, each equal to the sum of its own arguments.
+service_two_clients_case() {
+    local name="$1" client_role="$2"
+    pair_run "$name" add_two_oracle_server "$client_role"
+    local server_log="${LOG_DIR}/${name}-a.log" client_log="${LOG_DIR}/${name}-b.log"
+    local executions answered foreign wrong timeouts
+    executions=$(grep -c '^ORACLE_EXEC ' "$server_log" || true)
+    answered=$(grep -c 'verdict=OK' "$client_log" || true)
+    foreign=$(grep -c 'verdict=WRONG_ANSWER_FOREIGN_SUM' "$client_log" || true)
+    wrong=$(grep -c 'verdict=WRONG_ANSWER$' "$client_log" || true)
+    timeouts=$(grep -c 'verdict=TIMEOUT' "$client_log" || true)
+    if [[ "${answered:-0}" -eq 8 && "${foreign:-0}" -eq 0 && "${wrong:-0}" -eq 0 \
+          && "${timeouts:-0}" -eq 0 && "${executions:-0}" -eq 8 ]]; then
+        record "$name" PASS "8 of 8 answers are the sums of their own arguments, 8 executions on the server"
+    else
+        record "$name" FAIL "answers ${answered:-0} own, ${foreign:-0} foreign-sum, ${wrong:-0} wrong, ${timeouts:-0} timed out; server executions ${executions:-0} (need 8); see ${client_log} and ${server_log}"
+    fi
+}
+
+if selected service_two_clients_a_first; then
+    service_two_clients_case service_two_clients_a_first two_clients_a_first
+fi
+
+if selected service_two_clients_b_first; then
+    service_two_clients_case service_two_clients_b_first two_clients_b_first
+fi
+
+# service_counts: the graph counts of one service, read by a third container
+# while the server and an idle client come up. An observer that starts alone
+# must see 0 servers and 0 clients; once both are up it must see 1 and 1
+# (rclpy Node.count_services and Node.count_clients). Jazzy only: Humble's rmw
+# API has no rmw_count_services or rmw_count_clients, so there is nothing to ask.
+if selected service_counts; then
+    if [[ "$DISTRO" != jazzy ]]; then
+        echo "[gate-ros2-pubsub] service_counts not run on ${DISTRO}: its rmw API has no rmw_count_services/rmw_count_clients"
+    else
+        cnt_obs="hdds-${DISTRO}-counts-obs-$$"
+        cnt_srv="hdds-${DISTRO}-counts-srv-$$"
+        cnt_cli="hdds-${DISTRO}-counts-cli-$$"
+        start_side "$cnt_obs" count_observe $((SETTLE + COUNT_WINDOW + 15)) "$IP_A" "$IP_B"
+        sleep "$SETTLE"
+        start_side "$cnt_srv" service_server $((COUNT_WINDOW + 15)) "$IP_B" "$IP_A"
+        start_side "$cnt_cli" count_idle_client $((COUNT_WINDOW + 15)) "$IP_C" "$IP_A"
+        sleep $((COUNT_WINDOW + 5))
+        cnt_log="${LOG_DIR}/service_counts.log"
+        docker logs "$cnt_obs" > "$cnt_log" 2>&1 || true
+        docker logs "$cnt_srv" > "${LOG_DIR}/service_counts-server.log" 2>&1 || true
+        docker logs "$cnt_cli" > "${LOG_DIR}/service_counts-client.log" 2>&1 || true
+        stop_side "$cnt_obs"; stop_side "$cnt_srv"; stop_side "$cnt_cli"
+        first=$(grep '^COUNT ' "$cnt_log" | head -n1 | sed -n 's/.*services=\([0-9]*\) clients=\([0-9]*\).*/\1 \2/p')
+        last=$(grep '^COUNT ' "$cnt_log" | tail -n1 | sed -n 's/.*services=\([0-9]*\) clients=\([0-9]*\).*/\1 \2/p')
+        samples=$(grep -c '^COUNT ' "$cnt_log" || true)
+        if [[ "$first" == "0 0" && "$last" == "1 1" ]]; then
+            record service_counts PASS "observer saw 0 servers and 0 clients alone, then 1 server and 1 client (services and clients, ${samples} samples)"
+        else
+            record service_counts FAIL "first sample services/clients '${first:-none}', last sample '${last:-none}' (${samples} samples, expected 0 0 then 1 1); see ${cnt_log}"
+        fi
+    fi
+fi
+
+# cpp_take_refuses_short_body: the subscriber (C++) is the first side, so it is listening before the
+# publisher starts sending.
+if selected cpp_take_refuses_short_body; then
+    pair_run cpp_take_refuses_short_body short_body_sub short_body_pub
+    short_body_log="${LOG_DIR}/cpp_take_refuses_short_body-a.log"
+    short_body_done=$(grep -E 'SHORT_BODY_SUB_DONE' "$short_body_log" | tail -n 1)
+    short_body_received=$(printf '%s\n' "$short_body_done" | sed -n 's/.*received=\([0-9]*\).*/\1/p')
+    short_body_valid=$(printf '%s\n' "$short_body_done" | sed -n 's/.*valid=\([0-9]*\).*/\1/p')
+    short_body_take_errors=$(grep -c 'unexpectedly failed: deserialization failed' "$short_body_log" || true)
+    if [[ -n "$short_body_done" && -n "$short_body_received" && "$short_body_received" == "$short_body_valid" \
+          && "${short_body_valid:-0}" -ge 6 && "${short_body_take_errors:-0}" -ge 1 ]]; then
+        record cpp_take_refuses_short_body PASS "every delivered sample is a complete message (${short_body_valid}); ${short_body_take_errors} short sample(s) refused by the take"
+    else
+        record cpp_take_refuses_short_body FAIL "delivered ${short_body_received:-?} sample(s), ${short_body_valid:-?} complete, take refusals ${short_body_take_errors:-0}; done line: ${short_body_done:-none}; see ${short_body_log}"
     fi
 fi
 
@@ -440,6 +737,158 @@ if selected take_sequence; then
     fi
 fi
 
+if selected serialize_identity; then
+    # One process, no peer: the same three messages built as C structs and as
+    # C++ structs, serialized through rmw_serialize, must give the same bytes.
+    id_name="hdds-${DISTRO}-serialize_identity-$$"
+    start_side "$id_name" serialize_identity 60 "$IP_A" ""
+    docker wait "$id_name" >/dev/null 2>&1 || true
+    docker logs "$id_name" > "${LOG_DIR}/serialize_identity.log" 2>&1 || true
+    stop_side "$id_name"
+    id_missing=""
+    for type_name in JointState DiagnosticArray ParameterValue; do
+        grep -q -- "IDENTITY ${type_name} OK" "${LOG_DIR}/serialize_identity.log" \
+            || id_missing="${id_missing} ${type_name}"
+    done
+    if [[ -z "$id_missing" ]]; then
+        record serialize_identity PASS "C and C++ type support serialize identical bytes for JointState, DiagnosticArray and ParameterValue"
+    else
+        id_first=$(grep -E '^IDENTITY [A-Za-z]+ (DIFF|ERROR)' "${LOG_DIR}/serialize_identity.log" | head -n 1)
+        record serialize_identity FAIL "not identical (or not produced) for:${id_missing}; first probe line: ${id_first:-none}; see ${LOG_DIR}/serialize_identity.log"
+    fi
+fi
+
+if selected sigint_listener; then
+    # One container, no peer: a talker runs and stops first, then SIGINT goes to
+    # the listener alone. The listener must exit with code 0 within 3 s.
+    sl_name="hdds-${DISTRO}-sigint_listener-$$"
+    start_side "$sl_name" sigint_listener 60 "$IP_A" ""
+    timeout -k 5 90 docker wait "$sl_name" >/dev/null 2>&1 || true
+    docker logs "$sl_name" > "${LOG_DIR}/sigint_listener.log" 2>&1 || true
+    stop_side "$sl_name"
+    sl_line=$(grep -E '^SIGINT-CASE listener (PASS|FAIL)' "${LOG_DIR}/sigint_listener.log" | head -n 1)
+    if [[ "$sl_line" == "SIGINT-CASE listener PASS "* ]]; then
+        record sigint_listener PASS "${sl_line#SIGINT-CASE listener PASS }"
+    else
+        record sigint_listener FAIL "${sl_line:-no SIGINT-CASE line}; see ${LOG_DIR}/sigint_listener.log"
+    fi
+fi
+
+if selected sigint_server; then
+    # One container, no peer: an add_two_ints client makes one call and exits,
+    # then SIGINT goes to the idle server alone. The server must exit with code 0
+    # within 3 s.
+    ss_name="hdds-${DISTRO}-sigint_server-$$"
+    start_side "$ss_name" sigint_server 60 "$IP_A" ""
+    timeout -k 5 90 docker wait "$ss_name" >/dev/null 2>&1 || true
+    docker logs "$ss_name" > "${LOG_DIR}/sigint_server.log" 2>&1 || true
+    stop_side "$ss_name"
+    ss_line=$(grep -E '^SIGINT-CASE server (PASS|FAIL)' "${LOG_DIR}/sigint_server.log" | head -n 1)
+    if [[ "$ss_line" == "SIGINT-CASE server PASS "* ]]; then
+        record sigint_server PASS "${ss_line#SIGINT-CASE server PASS }"
+    else
+        record sigint_server FAIL "${ss_line:-no SIGINT-CASE line}; see ${LOG_DIR}/sigint_server.log"
+    fi
+fi
+
+# log_field <key> <probe line>: the value of key=value in one line.
+log_field() { printf '%s\n' "$2" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
+
+if selected service_same_process_hdds; then
+    # One node holds the server and the client of one service. rmw_hdds only,
+    # so there is no peer to compare with: the check is that the request ran
+    # exactly once with its arguments, and that the answer is their sum.
+    sp_name="hdds-${DISTRO}-service_same_process-$$"
+    start_side "$sp_name" same_process_service 60 "$IP_A" ""
+    timeout -k 5 90 docker wait "$sp_name" >/dev/null 2>&1 || true
+    sp_log="${LOG_DIR}/service_same_process_hdds.log"
+    docker logs "$sp_name" > "$sp_log" 2>&1 || true
+    stop_side "$sp_name"
+    sp_exec=$(grep -c '^ORACLE_EXEC ' "$sp_log" || true)
+    if grep -q '^ORACLE_EXEC n=1 a=7 b=-3$' "$sp_log" \
+       && grep -q 'args=7,-3 got=4 expect=4 verdict=OK$' "$sp_log" \
+       && [[ "${sp_exec:-0}" -eq 1 ]]; then
+        record service_same_process_hdds PASS "server ran once with (7,-3) and the client got 4 on one node (single container, no peer control applies)"
+    else
+        record service_same_process_hdds FAIL "server executions ${sp_exec:-0} (need 1 with a=7 b=-3), or no sum 4 in the client line; see ${sp_log}"
+    fi
+fi
+
+if selected service_same_container_hdds; then
+    # One container, no peer, transports at their defaults: the server and its
+    # clients share a host, so this is the same-host path of a service. Every
+    # call, from five separate rclcpp clients and from a run of rclpy calls,
+    # must be answered.
+    sc_name="hdds-${DISTRO}-service_same_container-$$"
+    start_side "$sc_name" service_same_container 120 "$IP_A" ""
+    timeout -k 5 150 docker wait "$sc_name" >/dev/null 2>&1 || true
+    sc_log="${LOG_DIR}/service_same_container_hdds.log"
+    docker logs "$sc_name" > "$sc_log" 2>&1 || true
+    stop_side "$sc_name"
+    sc_line=$(grep -E '^SAME-CONTAINER-CASE (PASS|FAIL)' "$sc_log" | head -n 1)
+    if [[ "$sc_line" == "SAME-CONTAINER-CASE PASS "* ]]; then
+        record service_same_container_hdds PASS "${sc_line#SAME-CONTAINER-CASE PASS }"
+    else
+        record service_same_container_hdds FAIL "${sc_line:-no SAME-CONTAINER-CASE line}; see ${sc_log}"
+    fi
+fi
+
+if selected send_request_no_server_hdds; then
+    # A send with no server anywhere must return at once: not wait for one to
+    # appear, not fail for want of one. Single container, no peer control.
+    ns_name="hdds-${DISTRO}-send_request_no_server-$$"
+    start_side "$ns_name" no_server_send 60 "$IP_A" ""
+    timeout -k 5 90 docker wait "$ns_name" >/dev/null 2>&1 || true
+    ns_log="${LOG_DIR}/send_request_no_server_hdds.log"
+    docker logs "$ns_name" > "$ns_log" 2>&1 || true
+    stop_side "$ns_name"
+    ns_line=$(grep -m 1 '^NO_SERVER_SEND ' "$ns_log" || true)
+    ns_ok=$(log_field ok "$ns_line")
+    ns_ms=$(log_field ms "$ns_line")
+    if [[ "$ns_ok" == 1 && "$ns_ms" =~ ^[0-9]+$ ]] && (( ns_ms < 100 )); then
+        record send_request_no_server_hdds PASS "send with no server returned RMW_RET_OK in ${ns_ms} ms (< 100 ms; single container, no peer control applies)"
+    else
+        record send_request_no_server_hdds FAIL "probe line: ${ns_line:-none} (need ok=1 and ms < 100); see ${ns_log}"
+    fi
+fi
+
+# A request whose body cannot be decoded must be refused by the server, which
+# goes on serving. The writer sends such requests under a valid identity while
+# the oracle server runs; a real call is then made. The call must be answered
+# and the oracle must have executed that one call only.
+if selected service_undeserializable_request_hdds; then
+    ur_server="hdds-${DISTRO}-undeser-server-$$"
+    ur_writer="hdds-${DISTRO}-undeser-writer-$$"
+    ur_call="hdds-${DISTRO}-undeser-call-$$"
+    start_side "$ur_server" add_two_oracle_server 90 "$IP_A" ""
+    sleep "$SETTLE"
+    start_side "$ur_writer" undeserializable_writer 30 "$IP_B" ""
+    sleep 6
+    start_side "$ur_call" framing_call 30 "$IP_C" ""
+    timeout -k 5 40 docker wait "$ur_call" >/dev/null 2>&1 || true
+    ur_log="${LOG_DIR}/service_undeserializable_request_hdds.call.log"
+    ur_srv="${LOG_DIR}/service_undeserializable_request_hdds.server.log"
+    ur_wr="${LOG_DIR}/service_undeserializable_request_hdds.writer.log"
+    docker logs "$ur_call" > "$ur_log" 2>&1 || true
+    docker logs "$ur_server" > "$ur_srv" 2>&1 || true
+    docker logs "$ur_writer" > "$ur_wr" 2>&1 || true
+    stop_side "$ur_server"; stop_side "$ur_writer"; stop_side "$ur_call"
+    ur_exec=$(grep -c '^ORACLE_EXEC ' "$ur_srv" || true)
+    # The executor must not see an error for an undecodable sample: rclcpp
+    # reports one as "unexpectedly failed", and the answer alone does not show
+    # it. The samples must also have reached the take, or the case proves nothing.
+    if grep -q 'sum=5' "$ur_log" \
+       && grep -q '^ORACLE_EXEC n=1 a=2 b=3$' "$ur_srv" \
+       && [[ "${ur_exec:-0}" -eq 1 ]] \
+       && ! grep -q 'unexpectedly failed' "$ur_srv" \
+       && grep -q 'deserializ' "$ur_srv" \
+       && [[ "$(grep -c 'GARBAGE_SENT' "$ur_wr")" -gt 0 ]]; then
+        record service_undeserializable_request_hdds PASS "undecodable requests were refused without an executor error; the server answered the real call (sum=5) and executed only that call (${ur_exec} execution)"
+    else
+        record service_undeserializable_request_hdds FAIL "executor error or server executions ${ur_exec:-0} (need exactly the one call a=2 b=3, no 'unexpectedly failed', and a refusal logged); see ${ur_log} and ${ur_srv}"
+    fi
+fi
+
 if selected rust_log; then
     # RUST_LOG did nothing inside a ROS 2 process: no rmw entry point ever
     # brought env_logger up. An `hdds::` line in the container log is the
@@ -478,7 +927,10 @@ fi
     printf '  ],\n'
     printf '  "failed": %s\n' "$FAILED"
     printf '}\n'
-} > "${LOG_DIR}/result.json"
+} > "${LOG_DIR}/result.json" || {
+    echo "[gate-ros2-pubsub] could not write ${LOG_DIR}/result.json" >&2
+    exit 2
+}
 
 echo "[gate-ros2-pubsub] ${DISTRO}: $(( ${#RESULTS[@]} - FAILED ))/${#RESULTS[@]} cases passed"
 echo "[gate-ros2-pubsub] evidence: ${LOG_DIR}"
@@ -491,4 +943,9 @@ if [[ ${#RESULTS[@]} -eq 0 ]]; then
     exit 2
 fi
 
-exit "$FAILED"
+# The exit status is a verdict: 0 every case passed, 1 at least one FAIL. The
+# count of failures is in the summary line and in result.json.
+if [[ $FAILED -gt 0 ]]; then
+    exit 1
+fi
+exit 0

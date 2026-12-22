@@ -2004,6 +2004,44 @@ mod tests {
             .collect()
     }
 
+    /// The gate step of a refused change must be monotonic. A
+    /// sequence already passed, stepped over again (a retransmission, a duplicate,
+    /// a GAP over it), must not move the gate back below its next expected sequence.
+    #[test]
+    fn a_passed_sequence_stepped_over_again_does_not_move_the_gate_back() {
+        let mut gate = ReorderGate::new(true, false);
+        let key = [9u8; 16];
+        let _ = gate.on_heartbeat(key, 1);
+        for seq in 1..=7 {
+            assert_eq!(
+                gate.on_data(key, seq, payload(u8::try_from(seq).expect("a tag")))
+                    .len(),
+                1,
+                "1..=7 in order"
+            );
+        }
+        assert_eq!(gate.next_seq(&key), Some(8));
+        assert!(
+            gate.on_non_data(key, 5).is_empty(),
+            "a passed sequence: nothing"
+        );
+        assert_eq!(
+            gate.next_seq(&key),
+            Some(8),
+            "stepping over 5 again keeps 8"
+        );
+        assert!(
+            gate.on_gap(key, 5, 6, Vec::new()).is_empty(),
+            "a GAP over 5: nothing"
+        );
+        assert_eq!(gate.next_seq(&key), Some(8), "a GAP over 5 keeps 8");
+        assert_eq!(
+            gate.on_data(key, 8, payload(8)).len(),
+            1,
+            "8 still in order"
+        );
+    }
+
     #[test]
     fn places_to_keep_counts_the_awaited_sequences_below() {
         let mut gate = ReorderGate::new(true, false);

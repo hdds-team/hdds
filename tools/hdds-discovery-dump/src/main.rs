@@ -21,7 +21,7 @@ use std::time::Duration;
 /// Dump live DDS discovery state
 #[derive(Parser, Debug)]
 #[command(name = "hdds-discovery-dump")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "Dump DDS discovery state (participants, readers, writers)")]
 struct Args {
     /// DDS domain ID

@@ -14,6 +14,8 @@ use hdds_c::{
 use std::ffi::{c_void, CString};
 use std::time::{Duration, Instant};
 
+static DOMAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn snapshot() -> HddsMetricsSnapshot {
     unsafe {
         let metrics = hdds_telemetry_init();
@@ -30,6 +32,7 @@ fn snapshot() -> HddsMetricsSnapshot {
 
 #[test]
 fn a_c_write_and_a_c_take_are_counted_like_any_other() {
+    let _domain_lock = DOMAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // A domain in the 200..=230 band, leases below it held until one fits.
     let mut skipped = Vec::new();
     let lease = loop {

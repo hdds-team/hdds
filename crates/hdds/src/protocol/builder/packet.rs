@@ -694,6 +694,11 @@ pub fn build_data_packet_grouped_ts(
     key_hash: Option<&[u8; 16]>,
     sealed: bool,
 ) -> Vec<u8> {
+    // Test switch: a topic switched on sends XCDR1 samples.
+    #[cfg(any(test, feature = "test-support"))]
+    let version = crate::dds::writer::emit_canonical::xcdr1_samples_for_tests::version_for(
+        topic, sequence, version,
+    );
     let encapsulated_payload = encapsulate_serialized_payload(
         encap_kind_for_version(ctx.encapsulation_kind, version),
         payload,
@@ -726,6 +731,8 @@ pub fn build_data_packet_grouped_ts(
     // its SEDP announcement names in PID_GROUP_ENTITY_ID / PID_GROUP_GUID:
     // two Publishers of one participant are told apart.
     let publisher_entity_id = group_sn.map(|_| ctx.publisher_entity_id);
+    // Test switch: a topic switched off omits PID_KEY_HASH here.
+    let key_hash = crate::dds::writer::emit_canonical::data_key_hash(topic, key_hash);
     let inline_qos = super::helpers::build_inline_qos_grouped(
         topic,
         coherent_sn,
@@ -790,6 +797,186 @@ pub fn build_data_packet_grouped_ts(
     packet.extend_from_slice(&encapsulated_payload);
 
     packet
+}
+
+/// PID_RELATED_SAMPLE_IDENTITY value: GUID (16) + SequenceNumber_t (8).
+const RELATED_IDENTITY_VALUE_LEN: u16 = 24;
+
+/// Append one identity PID (0x0083 or 0x800f): the 24-byte value is the
+/// GUID, then the SN as a high i32 and a low u32. `None` writes
+/// SEQUENCENUMBER_UNKNOWN (-1, 0).
+fn append_pid_related_identity(buf: &mut Vec<u8>, pid: u16, guid: &[u8; 16], sn: Option<u64>) {
+    buf.extend_from_slice(&pid.to_le_bytes());
+    buf.extend_from_slice(&RELATED_IDENTITY_VALUE_LEN.to_le_bytes());
+    buf.extend_from_slice(guid);
+    let (high, low) = match sn {
+        Some(value) => crate::protocol::rtps::split_sequence_number(value),
+        None => (-1i32, 0u32),
+    };
+    buf.extend_from_slice(&high.to_le_bytes());
+    buf.extend_from_slice(&low.to_le_bytes());
+}
+
+/// What a service frame puts on the wire: the inline QoS of its DATA or of the
+/// first of its DATA_FRAGs, the DATA flags, and the serialized sample that
+/// follows the encapsulation header (the body for an OOB frame, the 16 prefix
+/// bytes then the body for an IB16 frame).
+struct ServiceWire<'a> {
+    inline_qos: Vec<u8>,
+    flags: u8,
+    sample: &'a [u8],
+}
+
+/// Splits a service frame (see `dds::service_frame`) into what its packets
+/// carry. `None` when the frame does not decode or the topic cannot be
+/// encoded.
+fn service_wire<'a>(topic: &str, frame: &'a [u8]) -> Option<ServiceWire<'a>> {
+    use crate::dds::service_frame::{
+        decode, Frame, OOB_HEADER_LEN, PID_CUSTOM_RELATED_SAMPLE_IDENTITY,
+        PID_RELATED_SAMPLE_IDENTITY,
+    };
+
+    match decode(frame)? {
+        Frame::Oob {
+            guid,
+            sn,
+            wire_sn_unknown,
+            ..
+        } => {
+            let mut qos = Vec::with_capacity(128);
+            if !super::helpers::append_pid_topic_name(&mut qos, topic) {
+                return None;
+            }
+            let identity = if wire_sn_unknown { None } else { Some(sn) };
+            append_pid_related_identity(&mut qos, PID_RELATED_SAMPLE_IDENTITY, &guid, identity);
+            append_pid_related_identity(
+                &mut qos,
+                PID_CUSTOM_RELATED_SAMPLE_IDENTITY,
+                &guid,
+                identity,
+            );
+            // PID_SENTINEL (0x0001) with a zero length ends the parameter list.
+            qos.extend_from_slice(&0x0001u16.to_le_bytes());
+            qos.extend_from_slice(&0u16.to_le_bytes());
+            Some(ServiceWire {
+                inline_qos: qos,
+                // LE | Q | D
+                flags: 0x07,
+                sample: &frame[OOB_HEADER_LEN..],
+            })
+        }
+        Frame::Ib16 { .. } => Some(ServiceWire {
+            inline_qos: Vec::new(),
+            // LE | D: the identity is in the payload, no inline QoS
+            flags: 0x05,
+            sample: &frame[1..],
+        }),
+    }
+}
+
+/// Build the DATA of one service sample from its frame (see
+/// `dds::service_frame`). An OOB frame carries its identity in inline QoS
+/// (PID 0x0083 and PID 0x800f, the same value) after the topic name; an IB16
+/// frame carries its 16 prefix bytes at the start of the body and no inline
+/// QoS. Empty when the frame does not decode or the topic cannot be encoded.
+pub fn build_service_data_packet(
+    ctx: &RtpsEndpointContext,
+    topic: &str,
+    sequence: u64,
+    frame: &[u8],
+    version: CdrVersion,
+    source_ts: (u32, u32),
+) -> Vec<u8> {
+    let Some(wire) = service_wire(topic, frame) else {
+        return Vec::new();
+    };
+    let encap = encap_kind_for_version(ctx.encapsulation_kind, version);
+    let encapsulated_payload = encapsulate_serialized_payload(encap, wire.sample, false);
+    let inline_qos = wire.inline_qos;
+    let flags = wire.flags;
+
+    let submsg_body_len = 20 + inline_qos.len() + encapsulated_payload.len();
+    let Some(octets_to_next) = data_body_octets(submsg_body_len) else {
+        return Vec::new();
+    };
+    let (ts_sec, ts_frac) = source_ts;
+    let info_ts = encode_info_ts(ts_sec, ts_frac);
+
+    let mut packet = Vec::with_capacity(20 + info_ts.len() + 4 + submsg_body_len);
+    packet.extend_from_slice(RTPS_MAGIC);
+    packet.extend_from_slice(&[RTPS_VERSION_MAJOR, RTPS_VERSION_MINOR]);
+    packet.extend_from_slice(&HDDS_VENDOR_ID);
+    packet.extend_from_slice(&ctx.guid_prefix);
+    packet.extend_from_slice(&info_ts);
+    packet.push(0x15);
+    packet.push(flags);
+    packet.extend_from_slice(&octets_to_next.to_le_bytes());
+    packet.extend_from_slice(&0u16.to_le_bytes());
+    packet.extend_from_slice(&16u16.to_le_bytes());
+    packet.extend_from_slice(&ctx.reader_entity_id);
+    packet.extend_from_slice(&ctx.writer_entity_id);
+    packet.extend_from_slice(&sequence_number_le_bytes(sequence));
+    packet.extend_from_slice(&inline_qos);
+    packet.extend_from_slice(&encapsulated_payload);
+    packet
+}
+
+/// Whether a service frame is sent as DATA_FRAG: its serialized sample (the
+/// body, preceded by the 16 prefix bytes of an IB16 frame) is longer than one
+/// DATA carries (`should_fragment`). The size of the frame, which holds
+/// bytes no packet carries, does not decide. False for a frame that does not
+/// decode: its packet cannot be built either way.
+pub fn service_frame_needs_fragments(frame: &[u8]) -> bool {
+    use crate::dds::service_frame::{decode, Frame, IB16_PREFIX_LEN};
+    match decode(frame) {
+        Some(Frame::Oob { body, .. }) => should_fragment(body.len()),
+        Some(Frame::Ib16 { body, .. }) => should_fragment(IB16_PREFIX_LEN + body.len()),
+        None => false,
+    }
+}
+
+/// The length of the inline QoS the first DATA_FRAG of a service frame
+/// carries (0 for an IB16 frame, `None` when its packet cannot be built).
+pub fn service_frame_inline_qos_len(topic: &str, frame: &[u8]) -> Option<usize> {
+    service_wire(topic, frame).map(|wire| wire.inline_qos.len())
+}
+
+/// Build the DATA_FRAG packets of one service frame (see
+/// `dds::service_frame`): its serialized sample is fragmented, and an OOB
+/// frame's identity (PID 0x0083 and PID 0x800f, as `build_service_data_packet`
+/// writes them) goes in the inline QoS of every fragment, so a receiver that
+/// takes the identity of a sample from the first fragment it receives finds it
+/// whichever fragment that is. An IB16 frame's 16 prefix bytes start the
+/// sample, so they travel in the first fragment. Empty when the frame does not
+/// decode, the topic cannot be encoded, the sample does not need fragments, or
+/// a fragment cannot be framed.
+pub fn build_service_data_frag_packets_ts(
+    ctx: &RtpsEndpointContext,
+    topic: &str,
+    sequence: u64,
+    frame: &[u8],
+    fragment_size: usize,
+    version: CdrVersion,
+    source_ts: (u32, u32),
+) -> Vec<Vec<u8>> {
+    let Some(wire) = service_wire(topic, frame) else {
+        return Vec::new();
+    };
+    let mut packets = build_data_frag_packets_ts(
+        ctx,
+        sequence,
+        wire.sample,
+        fragment_size,
+        version,
+        source_ts,
+        false,
+    );
+    if !wire.inline_qos.is_empty()
+        && !put_inline_qos_in_every_fragment(&mut packets, &wire.inline_qos)
+    {
+        return Vec::new();
+    }
+    packets
 }
 
 /// Build an End-of-Coherent-Set (ECS) DATA submessage per RTPS v2.5 sec. 8.7.5.
@@ -1550,29 +1737,72 @@ pub fn data_frag_inline_qos(
 /// carry none. Returns false, leaving the packets as they were, when the
 /// first is not of that shape or the list would not fit the submessage.
 pub fn put_inline_qos_in_first_fragment(packets: &mut [Vec<u8>], inline_qos: &[u8]) -> bool {
-    // RTPS header 20, INFO_TS 12, then the DATA_FRAG submessage: its
-    // header 4 and fixed fields 32 (extraFlags, octetsToInlineQos = 28,
-    // readerId, writerId, writerSN, fragmentStartingNum,
-    // fragmentsInSubmessage, fragmentSize, sampleSize).
-    const SUBMESSAGE: usize = 32;
-    const INLINE_QOS: usize = SUBMESSAGE + 4 + 32;
-    let Some(first) = packets.first_mut() else {
+    match packets.first_mut() {
+        Some(first) => match grown_submessage_length(first, inline_qos.len()) {
+            Some(grown) => {
+                splice_inline_qos(first, grown, inline_qos);
+                true
+            }
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Put `inline_qos` in every one of the DATA_FRAG `packets` (shaped as for
+/// `put_inline_qos_in_first_fragment`): the same parameter list in each
+/// fragment, as Fast DDS's own writer sends an identity. Returns false,
+/// leaving the packets as they were, when any of them is not of that shape
+/// or the list would not fit its submessage.
+fn put_inline_qos_in_every_fragment(packets: &mut [Vec<u8>], inline_qos: &[u8]) -> bool {
+    let Some(grown) = packets
+        .iter()
+        .map(|packet| grown_submessage_length(packet, inline_qos.len()))
+        .collect::<Option<Vec<u16>>>()
+    else {
         return false;
     };
-    if first.len() < INLINE_QOS || first[SUBMESSAGE] != 0x16 || first[SUBMESSAGE + 1] & 0x01 == 0 {
-        return false;
+    for (packet, grown) in packets.iter_mut().zip(grown) {
+        splice_inline_qos(packet, grown, inline_qos);
+    }
+    true
+}
+
+// RTPS header 20, INFO_TS 12, then the DATA_FRAG submessage: its header 4
+// and fixed fields 32 (extraFlags, octetsToInlineQos = 28, readerId,
+// writerId, writerSN, fragmentStartingNum, fragmentsInSubmessage,
+// fragmentSize, sampleSize).
+const DATA_FRAG_SUBMESSAGE: usize = 32;
+const DATA_FRAG_INLINE_QOS: usize = DATA_FRAG_SUBMESSAGE + 4 + 32;
+
+/// The octetsToNextHeader of a DATA_FRAG `packet` once `qos_len` octets of
+/// inline QoS are added; `None` when it is not a little-endian DATA_FRAG
+/// packet of the shape above or the result does not fit the field.
+fn grown_submessage_length(packet: &[u8], qos_len: usize) -> Option<u16> {
+    if packet.len() < DATA_FRAG_INLINE_QOS
+        || packet[DATA_FRAG_SUBMESSAGE] != 0x16
+        || packet[DATA_FRAG_SUBMESSAGE + 1] & 0x01 == 0
+    {
+        return None;
     }
     let body = usize::from(u16::from_le_bytes([
-        first[SUBMESSAGE + 2],
-        first[SUBMESSAGE + 3],
+        packet[DATA_FRAG_SUBMESSAGE + 2],
+        packet[DATA_FRAG_SUBMESSAGE + 3],
     ]));
-    let Ok(grown) = u16::try_from(body + inline_qos.len()) else {
-        return false;
-    };
-    first[SUBMESSAGE + 1] |= 0x02;
-    first[SUBMESSAGE + 2..SUBMESSAGE + 4].copy_from_slice(&grown.to_le_bytes());
-    first.splice(INLINE_QOS..INLINE_QOS, inline_qos.iter().copied());
-    true
+    u16::try_from(body + qos_len).ok()
+}
+
+/// Set the Q flag of a DATA_FRAG `packet` accepted by
+/// `grown_submessage_length`, give its submessage the length that returned
+/// and insert `inline_qos` before the fragment.
+fn splice_inline_qos(packet: &mut Vec<u8>, grown: u16, inline_qos: &[u8]) {
+    packet[DATA_FRAG_SUBMESSAGE + 1] |= 0x02;
+    packet[DATA_FRAG_SUBMESSAGE + 2..DATA_FRAG_SUBMESSAGE + 4]
+        .copy_from_slice(&grown.to_le_bytes());
+    packet.splice(
+        DATA_FRAG_INLINE_QOS..DATA_FRAG_INLINE_QOS,
+        inline_qos.iter().copied(),
+    );
 }
 
 /// Build a single DATA_FRAG packet.
@@ -1764,12 +1994,20 @@ pub fn build_dispose_packet_with_context_coherent_ts(
     // stays aligned, and the options count that padding, as for a sample.
     // Options saying 0 behind up to three padding octets would tell a
     // receiver honouring them that the padding was key.
+    // Test switch: a topic switched on sends its lifecycle keys as XCDR1.
+    #[cfg(any(test, feature = "test-support"))]
+    let version =
+        crate::dds::writer::emit_canonical::xcdr1_samples_for_tests::lifecycle_version_for(
+            topic, version,
+        );
     let key_payload = encapsulate_serialized_payload(
         encap_kind_for_version(ctx.encapsulation_kind, version),
         serialized_key,
         sealed,
     );
 
+    // Test switch: a topic switched off for key-only omits PID_KEY_HASH here.
+    let key_hash = crate::dds::writer::emit_canonical::dispose_key_hash(topic, key_hash);
     let inline_qos = build_inline_qos_for_dispose_coherent(
         topic,
         key_hash,

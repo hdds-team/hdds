@@ -53,7 +53,7 @@ The scripted, repeatable Windows build is a cross-build from Linux with the
 ## Clone the Repository
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 ```
 
@@ -140,6 +140,30 @@ cmake --build build
 Output:
 - `target/release/libhdds_c.a` -- C FFI layer
 - `sdk/cxx/build/libhdds_cxx.a` -- C++ RAII wrappers
+
+</details>
+
+<details>
+<summary>One CMake build from the repository root</summary>
+
+The `CMakeLists.txt` at the repository root runs cargo for `hdds-c` and builds the C++ SDK on top
+of it, so CMake alone drives the build:
+
+```bash
+cmake -S . -B build    # a single-config generator defaults to Release
+cmake --build build
+```
+
+Output, inside the build directory:
+- `build/release/libhdds_c.a` -- C FFI layer
+- `build/sdk/cxx/libhdds_cxx.a` -- C++ RAII wrappers
+
+`-DBUILD_HDDS_CXX=OFF` builds the C library only; `-DBUILD_EXAMPLES=ON` and `-DBUILD_TESTS=ON`
+add the C++ examples and tests.
+
+Another CMake project can take HDDS in with `add_subdirectory(path/to/hdds)` and link
+`hdds::hdds_c` or `hdds::hdds_cxx`. By default, the `find_package(hdds)` config in `sdk/cmake` and
+the sample projects look in `target/release` and `sdk/cxx/build`, not in this build directory.
 
 </details>
 

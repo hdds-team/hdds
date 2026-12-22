@@ -29,7 +29,7 @@ log = "0.4"
 axum = { version = "0.7", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 clap = { version = "4", optional = true, features = ["derive"] }
-hdds = { version = "1.5.0", path = "../hdds", optional = true }
+hdds = { version = "1.5.1", path = "../hdds", optional = true }
 
 [dev-dependencies]
 tempfile = "3.0"

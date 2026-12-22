@@ -1,0 +1,9 @@
+# Cyclone DDS 0.11.0 idlc TypeObjects of ros_typeobject_corpus.idl, extracted by
+# extract_typeobjects.py exactly as cyclone-0.11-typeobjects.txt (same checks, same
+# line format). Kept apart from typeobject_corpus.idl because the minimal object of
+# dds_::InnerL_ is the minimal object of InnerL: a minimal TypeObject carries no name.
+#
+# <type> <C|M> <EquivalenceHash> <serialized TypeObject: DHEADER, EK octet,
+#                                 then the Complete/MinimalTypeObject>
+dds_::InnerL_ C 2711dc89b7f7538530c3d8c5ae55 3c000000f251010016000000000000000e0000006464735f3a3a496e6e65724c5f00000018000000010000001000000000000000010004000200000078000000
+dds_::InnerL_ M c73b470caafdb605b296425893c0 23000000f1510100010000000000000013000000010000000b000000000000000100049dd4e461

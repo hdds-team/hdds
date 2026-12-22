@@ -9,6 +9,8 @@
 #include <rosidl_typesupport_introspection_c/identifier.h>
 #include <rosidl_typesupport_introspection_c/message_introspection.h>
 
+#include "typesupport_introspection.h"  // NOLINT(build/include_subdir)
+
 #include <rcutils/allocator.h>
 #include <rcutils/error_handling.h>
 #include <rcutils/logging_macros.h>
@@ -17,42 +19,9 @@
 
 #include "hdds.h"  // NOLINT(build/include_subdir)
 #include "rmw_hdds/ffi.h"
+#include "rmw_hdds/names.h"
 #include "rmw_hdds/types.h"
 #include "rmw_hdds/qos.h"
-
-/// Try to extract the raw struct size from introspection type support.
-/// Returns 0 if introspection is unavailable.
-static size_t
-get_message_size_from_introspection(const rosidl_message_type_support_t * introspection_ts)
-{
-    if (introspection_ts == NULL) {
-        return 0u;
-    }
-    const rosidl_typesupport_introspection_c__MessageMembers * members =
-        (const rosidl_typesupport_introspection_c__MessageMembers *)introspection_ts->data;
-    if (members == NULL) {
-        return 0u;
-    }
-    return members->size_of_;
-}
-
-static const rosidl_message_type_support_t *
-get_typesupport_handle(
-    const rosidl_message_type_support_t * type_support,
-    const char * identifier)
-{
-    if (type_support == NULL || identifier == NULL) {
-        return NULL;
-    }
-
-    const rosidl_message_type_support_t * handle =
-        get_message_typesupport_handle(type_support, identifier);
-    if (handle != NULL) {
-        return handle;
-    }
-
-    return NULL;
-}
 
 static rcutils_allocator_t
 select_allocator(const rcutils_allocator_t * allocator)
@@ -61,38 +30,6 @@ select_allocator(const rcutils_allocator_t * allocator)
         return *allocator;
     }
     return rcutils_get_default_allocator();
-}
-
-static const char *
-normalize_topic(const char * topic_name)
-{
-    if (topic_name == NULL) {
-        return NULL;
-    }
-    if (topic_name[0] == '/' && topic_name[1] != '\0') {
-        return topic_name + 1;
-    }
-    return topic_name;
-}
-
-static rmw_hdds_codec_kind_t
-select_codec_for_topic(const char * topic_name)
-{
-    const char * normalized = normalize_topic(topic_name);
-    if (normalized == NULL) {
-        return RMW_HDDS_CODEC_NONE;
-    }
-
-    if (strcmp(normalized, "chatter") == 0) {
-        return RMW_HDDS_CODEC_STRING;
-    }
-    if (strcmp(normalized, "rosout") == 0) {
-        return RMW_HDDS_CODEC_LOG;
-    }
-    if (strcmp(normalized, "parameter_events") == 0) {
-        return RMW_HDDS_CODEC_PARAMETER_EVENT;
-    }
-    return RMW_HDDS_CODEC_NONE;
 }
 
 static rmw_ret_t
@@ -191,48 +128,57 @@ rmw_publisher_t * rmw_create_publisher(
         return NULL;
     }
 
-    bool has_introspection = true;
-    rmw_hdds_codec_kind_t codec_kind = RMW_HDDS_CODEC_NONE;
+    rmw_hdds_name_status_t name_status = RMW_HDDS_NAME_OK;
+    char * dds_copy = rmw_hdds_alloc_dds_name(
+        RMW_HDDS_NAME_ROLE_TOPIC,
+        topic_name,
+        qos_profile->avoid_ros_namespace_conventions,
+        allocator.allocate,
+        allocator.state,
+        &name_status);
+    if (dds_copy == NULL) {
+        allocator.deallocate(topic_copy, allocator.state);
+        allocator.deallocate(impl, allocator.state);
+        allocator.deallocate(publisher, allocator.state);
+        if (name_status == RMW_HDDS_NAME_INVALID) {
+            RMW_SET_ERROR_MSG("invalid topic name: a ROS topic name must start with '/'");
+        } else {
+            RMW_SET_ERROR_MSG("failed to allocate DDS topic name");
+        }
+        return NULL;
+    }
+
     const rosidl_message_type_support_t * introspection_ts =
-        get_typesupport_handle(type_support, rosidl_typesupport_introspection_c__identifier);
+        rmw_hdds_introspection_typesupport(type_support);
     if (introspection_ts == NULL) {
-        has_introspection = false;
-        introspection_ts = type_support;
-        if (rcutils_error_is_set()) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Clearing error state after missing introspection for publisher on '%s'",
-                topic_name);
-            rcutils_reset_error();
-        }
-        codec_kind = select_codec_for_topic(topic_name);
-        if (codec_kind == RMW_HDDS_CODEC_NONE) {
-            RCUTILS_LOG_WARN_NAMED(
-                "rmw_hdds",
-                "Introspection type support unavailable for topic '%s'; messages will be dropped unless a fast codec is registered",
-                topic_name);
-        } else if (strcmp(normalize_topic(topic_name), "parameter_events") != 0) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Using HDDS fast codec path for publisher topic '%s'",
-                topic_name);
-        }
-        RCUTILS_LOG_WARN_NAMED(
-            "rmw_hdds",
-            "Introspection type support unavailable for topic '%s'; metadata-dependent features disabled",
-            topic_name);
-    } else {
-        rmw_hdds_error_t bind_status = rmw_hdds_context_bind_topic_type(
-            node_impl->context->native_ctx,
-            topic_name,
-            introspection_ts);
-        if (bind_status != RMW_HDDS_ERROR_OK) {
-            allocator.deallocate(topic_copy, allocator.state);
-            allocator.deallocate(impl, allocator.state);
-            allocator.deallocate(publisher, allocator.state);
-            RMW_SET_ERROR_MSG("failed to bind topic type");
-            return NULL;
-        }
+        allocator.deallocate(dds_copy, allocator.state);
+        allocator.deallocate(topic_copy, allocator.state);
+        allocator.deallocate(impl, allocator.state);
+        allocator.deallocate(publisher, allocator.state);
+        RMW_SET_ERROR_MSG("publisher type support has no introspection layout");
+        return NULL;
+    }
+    if (rmw_hdds_is_cpp_introspection(introspection_ts) && !hdds_rmw_cpp_runtime_available()) {
+        allocator.deallocate(dds_copy, allocator.state);
+        allocator.deallocate(topic_copy, allocator.state);
+        allocator.deallocate(impl, allocator.state);
+        allocator.deallocate(publisher, allocator.state);
+        RMW_SET_ERROR_MSG("C++ message types need the rmw_hdds C++ runtime");
+        return NULL;
+    }
+    HddsRosTypeHash bind_hash;
+    rmw_hdds_error_t bind_status = rmw_hdds_context_bind_topic_type_with_hash(
+        node_impl->context->native_ctx,
+        dds_copy,
+        introspection_ts,
+        rmw_hdds_type_hash_arg(introspection_ts, &bind_hash));
+    if (bind_status != RMW_HDDS_ERROR_OK) {
+        allocator.deallocate(dds_copy, allocator.state);
+        allocator.deallocate(topic_copy, allocator.state);
+        allocator.deallocate(impl, allocator.state);
+        allocator.deallocate(publisher, allocator.state);
+        RMW_SET_ERROR_MSG("failed to bind topic type");
+        return NULL;
     }
 
     struct HddsDataWriter * writer_ptr = NULL;
@@ -241,17 +187,18 @@ rmw_publisher_t * rmw_create_publisher(
     if (hdds_qos != NULL) {
         writer_status = rmw_hdds_context_create_writer_with_qos(
             node_impl->context->native_ctx,
-            topic_name,
+            dds_copy,
             hdds_qos,
             &writer_ptr);
         rmw_hdds_qos_destroy(hdds_qos);
     } else {
         writer_status = rmw_hdds_context_create_writer(
             node_impl->context->native_ctx,
-            topic_name,
+            dds_copy,
             &writer_ptr);
     }
     if (writer_status != RMW_HDDS_ERROR_OK || writer_ptr == NULL) {
+        allocator.deallocate(dds_copy, allocator.state);
         allocator.deallocate(topic_copy, allocator.state);
         allocator.deallocate(impl, allocator.state);
         allocator.deallocate(publisher, allocator.state);
@@ -266,52 +213,15 @@ rmw_publisher_t * rmw_create_publisher(
     impl->context = node_impl->context;
     impl->writer = writer_ptr;
     impl->topic_name = topic_copy;
+    impl->dds_topic_name = dds_copy;
     impl->type_support = introspection_ts;
     impl->qos_profile = *qos_profile;
-    impl->has_introspection = has_introspection;
     impl->registered_in_graph = false;
-    impl->codec_kind = codec_kind;
-    if (has_introspection) {
-        impl->raw_message_size = get_message_size_from_introspection(introspection_ts);
-    } else {
-        // Try harder to get message size for raw fallback.
-        // The type_support may be C++ (rosidl_typesupport_cpp) -- try both
-        // C and C++ introspection redirects.
-        impl->raw_message_size = 0u;
-        if (type_support != NULL && type_support->func != NULL) {
-            // Try C introspection first
-            const rosidl_message_type_support_t * retry_ts =
-                type_support->func(type_support, rosidl_typesupport_introspection_c__identifier);
-            if (rcutils_error_is_set()) { rcutils_reset_error(); }
-            if (retry_ts != NULL) {
-                impl->raw_message_size = get_message_size_from_introspection(retry_ts);
-                // Also update the stored type_support for future introspection publish
-                if (impl->raw_message_size > 0) {
-                    impl->type_support = retry_ts;
-                    impl->has_introspection = true;
-                }
-            }
-            // Try C++ introspection if C failed (performance_test uses cpp type support)
-            if (impl->raw_message_size == 0u) {
-                static const char * const cpp_introspection_id =
-                    "rosidl_typesupport_introspection_cpp";
-                retry_ts = type_support->func(type_support, cpp_introspection_id);
-                if (rcutils_error_is_set()) { rcutils_reset_error(); }
-                if (retry_ts != NULL) {
-                    // C++ MessageMembers has the same layout as C for size_of_
-                    impl->raw_message_size = get_message_size_from_introspection(retry_ts);
-                }
-            }
-        }
-    }
 
     RCUTILS_LOG_INFO_NAMED(
         "rmw_hdds",
-        "PUB-CREATE topic='%s' has_introspection=%d codec=%u raw_msg_size=%zu",
-        topic_name,
-        (int)impl->has_introspection,
-        (unsigned)impl->codec_kind,
-        impl->raw_message_size);
+        "PUB-CREATE topic='%s'",
+        topic_name);
 
     rmw_hdds_node_impl_t * node_impl_mut = (rmw_hdds_node_impl_t *)node_impl;
     rmw_ret_t track_status = rmw_hdds_endpoint_set_add(
@@ -321,6 +231,7 @@ rmw_publisher_t * rmw_create_publisher(
         allocator);
     if (track_status != RMW_RET_OK) {
         rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, impl->writer);
+        allocator.deallocate(impl->dds_topic_name, allocator.state);
         allocator.deallocate(impl->topic_name, allocator.state);
         allocator.deallocate(impl, allocator.state);
         allocator.deallocate(publisher, allocator.state);
@@ -332,12 +243,14 @@ rmw_publisher_t * rmw_create_publisher(
         uint8_t endpoint_gid[RMW_GID_STORAGE_SIZE];
         rmw_hdds_gid_from_ptr(endpoint_gid, impl->writer, node_impl->context->native_ctx);
         rmw_hdds_qos_profile_t endpoint_qos = rmw_hdds_qos_profile_from_rmw(&impl->qos_profile);
-        rmw_hdds_error_t endpoint_status = rmw_hdds_context_register_publisher_endpoint(
+        HddsRosTypeHash endpoint_hash;
+        rmw_hdds_error_t endpoint_status = rmw_hdds_context_register_publisher_endpoint_with_hash(
             node_impl->context->native_ctx,
             node_impl->name,
             node_impl->namespace_,
-            impl->topic_name,
+            impl->dds_topic_name,
             impl->type_support,
+            rmw_hdds_type_hash_arg(impl->type_support, &endpoint_hash),
             endpoint_gid,
             &endpoint_qos);
         if (endpoint_status != RMW_HDDS_ERROR_OK) {
@@ -346,6 +259,7 @@ rmw_publisher_t * rmw_create_publisher(
                 impl->topic_name,
                 impl->type_support);
             rmw_hdds_context_destroy_writer(node_impl->context->native_ctx, impl->writer);
+            allocator.deallocate(impl->dds_topic_name, allocator.state);
             allocator.deallocate(impl->topic_name, allocator.state);
             allocator.deallocate(impl, allocator.state);
             allocator.deallocate(publisher, allocator.state);
@@ -400,7 +314,7 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
             node_impl->context->native_ctx,
             node_impl->name,
             node_impl->namespace_,
-            impl->topic_name,
+            impl->dds_topic_name,
             endpoint_gid);
         impl->registered_in_graph = false;
     }
@@ -432,6 +346,10 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
     if (impl->topic_name != NULL) {
         allocator.deallocate(impl->topic_name, allocator.state);
         impl->topic_name = NULL;
+    }
+    if (impl->dds_topic_name != NULL) {
+        allocator.deallocate(impl->dds_topic_name, allocator.state);
+        impl->dds_topic_name = NULL;
     }
 
     allocator.deallocate(impl, allocator.state);
@@ -467,126 +385,27 @@ rmw_ret_t rmw_publish(
 
     rmw_ret_t status = RMW_RET_OK;
 
-    if (!impl->has_introspection) {
-        if (impl->codec_kind == RMW_HDDS_CODEC_NONE) {
-            // No introspection and no fast codec: use raw struct memcpy
-            // if we got the message size from C++ introspection at creation time.
-            if (impl->raw_message_size > 0) {
-                enum HddsError raw_err = hdds_writer_write(
-                    impl->writer,
-                    ros_message,
-                    impl->raw_message_size);
-                if (raw_err == HDDS_OK) {
-                    status = RMW_RET_OK;
-                    goto publish_done;
-                }
-            } else {
-                RCUTILS_LOG_WARN_NAMED(
-                    "rmw_hdds",
-                    "Dropping message on topic '%s': no introspection, no codec, raw_size=0",
-                    impl->topic_name != NULL ? impl->topic_name : "<unknown>");
-            }
-            // Raw fallback unavailable or failed; silently succeed to avoid spamming
-            return RMW_RET_OK;
+    const rosidl_message_type_support_t * introspection_ts = impl->type_support;
+    status = map_hdds_error(
+        rmw_hdds_context_publish(
+            impl->context->native_ctx,
+            impl->writer,
+            introspection_ts,
+            ros_message));
+    if (status != RMW_RET_OK) {
+        if (rmw_hdds_is_cpp_introspection(introspection_ts)) {
+            // A C++ message that cannot be encoded is an error, not a silent skip.
+            RMW_SET_ERROR_MSG("publish of a C++ message failed");
+            return RMW_RET_ERROR;
         }
-
-        RCUTILS_LOG_ERROR_NAMED(
+        RCUTILS_LOG_WARN_NAMED(
             "rmw_hdds",
-            "Publishing via fast codec %u for topic '%s'",
-            (unsigned)impl->codec_kind,
-            impl->topic_name != NULL ? impl->topic_name : "<unknown>");
-
-        if (impl->codec_kind == RMW_HDDS_CODEC_PARAMETER_EVENT) {
-            status = map_hdds_error(
-                rmw_hdds_publish_parameter_event_fast(
-                    impl->context->native_ctx,
-                    impl->writer,
-                    ros_message));
-        } else if (impl->codec_kind == RMW_HDDS_CODEC_STRING) {
-            // Bounded retry to push through transient backpressure
-            rmw_hdds_error_t hdds_status = RMW_HDDS_ERROR_OPERATION_FAILED;
-            for (int i = 0; i < 256; ++i) {
-                hdds_status = rmw_hdds_publish_string_fast(
-                    impl->context->native_ctx,
-                    impl->writer,
-                    ros_message);
-                if (hdds_status == RMW_HDDS_ERROR_OK) {
-                    RCUTILS_LOG_INFO_NAMED(
-                        "rmw_hdds",
-                        "fast codec publish succeeded topic='%s' attempt=%d",
-                        impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                        i + 1);
-                    break;
-                }
-            }
-            if (hdds_status != RMW_HDDS_ERROR_OK) {
-                RCUTILS_LOG_INFO_NAMED(
-                    "rmw_hdds",
-                    "fast codec publish failed topic='%s' status=%d; enqueuing fallback",
-                    impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                    (int)hdds_status);
-            }
-            status = map_hdds_error(hdds_status);
-            if (status != RMW_RET_OK) {
-                rmw_hdds_error_t fb_status = rmw_hdds_fallback_enqueue_string_fast(
-                    impl->topic_name,
-                    ros_message);
-                if (fb_status != RMW_HDDS_ERROR_OK) {
-                    RCUTILS_LOG_DEBUG_NAMED(
-                        "rmw_hdds",
-                        "string fallback enqueue failed for topic '%s' (status=%d)",
-                        impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                        (int)fb_status);
-                }
-                status = RMW_RET_OK;
-            }
-        } else if (impl->codec_kind == RMW_HDDS_CODEC_LOG) {
-#ifdef HDDS_HAVE_ROSLOG_FAST
-            status = map_hdds_error(
-                rmw_hdds_publish_log_fast(
-                    impl->context->native_ctx,
-                    impl->writer,
-                    ros_message));
-#else
-            // Fallback: ignore rosout publish if fast codec not available
-            return RMW_RET_OK;
-#endif
-        } else {
-            status = map_hdds_error(
-                rmw_hdds_context_publish_with_codec(
-                    impl->context->native_ctx,
-                    impl->writer,
-                    (uint8_t)impl->codec_kind,
-                    ros_message));
-        }
-
-        if (status != RMW_RET_OK) {
-            RCUTILS_LOG_WARN_NAMED(
-                "rmw_hdds",
-                "fast codec publish failed for topic '%s' (status=%d); temporary skip",
-                impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                (int)status);
-            status = RMW_RET_OK;
-        }
-    } else {
-        status = map_hdds_error(
-            rmw_hdds_context_publish(
-                impl->context->native_ctx,
-                impl->writer,
-                impl->type_support,
-                ros_message));
-
-        if (status != RMW_RET_OK) {
-            RCUTILS_LOG_WARN_NAMED(
-                "rmw_hdds",
-                "publish via introspection failed for topic '%s' (status=%d); temporary skip",
-                impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                (int)status);
-            status = RMW_RET_OK;
-        }
+            "publish via introspection failed for topic '%s' (status=%d); temporary skip",
+            impl->topic_name != NULL ? impl->topic_name : "<unknown>",
+            (int)status);
+        status = RMW_RET_OK;
     }
 
-publish_done:
     if (status == RMW_RET_OK) {
         rmw_hdds_error_t guard_status = rmw_hdds_context_set_guard(
             impl->context->native_ctx,
@@ -616,13 +435,13 @@ rmw_ret_t rmw_publisher_count_matched_subscriptions(
 
     rmw_hdds_publisher_impl_t * impl = (rmw_hdds_publisher_impl_t *)publisher->data;
     if (impl == NULL || impl->context == NULL || impl->context->native_ctx == NULL ||
-        impl->topic_name == NULL) {
+        impl->dds_topic_name == NULL) {
         RMW_SET_ERROR_MSG("publisher implementation is invalid");
         return RMW_RET_ERROR;
     }
 
     hdds_topic_match_ctx_t ctx = {
-        .topic_name = impl->topic_name,
+        .topic_name = impl->dds_topic_name,
         .count = 0u,
         .matched = false,
     };

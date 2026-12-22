@@ -207,7 +207,7 @@ impl TypeDescriptor {
                 size
             }
             TypeKind::Sequence(_) => 4, // Just the length
-            TypeKind::Array(arr) => arr.element_type.min_size() * arr.length,
+            TypeKind::Array(arr) => arr.element_type.min_size().saturating_mul(arr.length),
             TypeKind::Enum(e) => e.holder_size(),
             TypeKind::Union(u) => {
                 4 + u

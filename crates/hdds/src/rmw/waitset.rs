@@ -17,7 +17,7 @@ use crate::dds::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Identifier associated with a registered condition (stable across clones).
 pub type ConditionKey = u64;
@@ -101,35 +101,49 @@ impl RmwWaitSet {
 
     /// Wait for any attached condition to become active.
     pub fn wait(&self, timeout: Option<Duration>) -> ApiResult<Vec<ConditionKey>> {
-        let triggered = match self.inner.waitset.wait(timeout) {
-            Ok(list) => list,
-            Err(ApiError::WouldBlock) => {
-                self.drain_reader_events();
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.map(|total| total.saturating_sub(start.elapsed()));
+            let triggered = match self.inner.waitset.wait(remaining) {
+                Ok(list) => list,
+                Err(ApiError::WouldBlock) => {
+                    self.drain_reader_events();
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(err),
+            };
+            self.drain_reader_events();
+            // An empty list is a wake-up from `notify`, not a trigger.
+            if triggered.is_empty() {
                 return Ok(Vec::new());
             }
-            Err(err) => return Err(err),
-        };
-        self.drain_reader_events();
 
-        let registry = self
-            .inner
-            .registry
-            .lock()
-            .map_err(|_| ApiError::WouldBlock)?;
+            let registry = self
+                .inner
+                .registry
+                .lock()
+                .map_err(|_| ApiError::WouldBlock)?;
 
-        let mut keys = Vec::with_capacity(triggered.len());
-        for condition in triggered {
-            let key = condition.condition_id();
-            if registry.contains_key(&key) {
-                keys.push(key);
-            } else {
-                return Err(ApiError::Config(
-                    "triggered condition is not registered in this WaitSet".to_string(),
-                ));
+            // The trigger was consumed by the inner wait. A key detached
+            // meanwhile has no waiter left to report to, so it is skipped and
+            // also dropped from the inner waitset, or the next inner wait would
+            // consume its trigger again. The inner waitset normally no longer
+            // holds it, so the error from that detach is expected and ignored.
+            // When every trigger of this wait is skipped, the wait continues for
+            // the rest of its timeout instead of returning an empty list early.
+            let mut keys = Vec::with_capacity(triggered.len());
+            for condition in triggered {
+                let key = condition.condition_id();
+                if registry.contains_key(&key) {
+                    keys.push(key);
+                } else {
+                    let _ = self.inner.waitset.detach_condition(condition);
+                }
+            }
+            if !keys.is_empty() {
+                return Ok(keys);
             }
         }
-
-        Ok(keys)
     }
 
     /// Take and discard every attached reader's dispose events. See
@@ -235,3 +249,6 @@ impl Drop for ConditionHandle {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unregistered_trigger_tests;

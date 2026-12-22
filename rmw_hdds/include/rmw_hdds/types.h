@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rmw_hdds/guard_entry.h"
+
 #include <rosidl_runtime_c/message_type_support_struct.h>
 #include <rosidl_runtime_c/service_type_support_struct.h>
 #include <rosidl_typesupport_introspection_c/field_types.h>
@@ -59,13 +61,6 @@ struct HddsGuardCondition;
 struct rmw_hdds_context_t;
 struct rmw_hdds_waitset_t;
 struct rmw_guard_condition_s;
-
-typedef enum rmw_hdds_codec_kind_e {
-    RMW_HDDS_CODEC_NONE = 0,
-    RMW_HDDS_CODEC_STRING = 1,
-    RMW_HDDS_CODEC_LOG = 2,
-    RMW_HDDS_CODEC_PARAMETER_EVENT = 3,
-} rmw_hdds_codec_kind_t;
 
 typedef enum rmw_hdds_error_e {
     RMW_HDDS_ERROR_OK = 0,
@@ -264,10 +259,7 @@ rmw_hdds_endpoint_set_add(
         }
     }
 
-    /* A named local, not a compound literal with designated initialisers:
-     * this header is also included from C++ (codec_log.cpp,
-     * codec_parameter_event.cpp), where both are C-only constructs before
-     * C++20 and -Wpedantic says so on every build. */
+    /* A named local, not a compound literal with designated initialisers. */
     rmw_hdds_endpoint_entry_t entry;
     memset(&entry, 0, sizeof(entry));
     entry.topic_name = topic_name;
@@ -325,46 +317,32 @@ typedef struct rmw_hdds_wait_set_impl {
     rcutils_allocator_t allocator;
 } rmw_hdds_wait_set_impl_t;
 
-typedef struct rmw_hdds_guard_condition_impl {
-    uint32_t magic;
-    const struct HddsGuardCondition* handle;
-} rmw_hdds_guard_condition_impl_t;
-
-#define RMW_HDDS_GUARD_MAGIC 0x48444453u
-
 typedef struct rmw_hdds_subscription_impl {
     rmw_hdds_context_impl_t* context;
     struct HddsDataReader* reader;
     uint64_t condition_key;
-    char* topic_name;
+    char* topic_name;      // ROS name, as seen by rcl
+    char* dds_topic_name;  // DDS name, used for every wire-facing call
     char* type_name;  // ROS2 type name (e.g., "std_msgs/msg/Int32") for dynamic types
     const rosidl_message_type_support_t* type_support;
     rmw_qos_profile_t qos_profile;
-    bool has_introspection;
     bool use_dynamic_types;  // true if dynamic type descriptor is available
     bool registered_in_graph;
-    rmw_hdds_codec_kind_t codec_kind;
-    size_t raw_message_size;  // size_of from introspection, 0 if unknown
     char* content_filter_expression;
     rcutils_string_array_t content_filter_parameters;
     rmw_hdds_content_filter_t content_filter;
     rmw_event_callback_t message_callback;
     const void* message_user_data;
-    // SHM messages whose size was not raw_message_size: consumed out of
-    // contract, never delivered from SHM (see rmw_take).
-    uint64_t shm_size_mismatches;
 } rmw_hdds_subscription_impl_t;
 
 typedef struct rmw_hdds_publisher_impl {
     rmw_hdds_context_impl_t* context;
     struct HddsDataWriter* writer;
-    char* topic_name;
+    char* topic_name;      // ROS name, as seen by rcl
+    char* dds_topic_name;  // DDS name, used for every wire-facing call
     const rosidl_message_type_support_t* type_support;
     rmw_qos_profile_t qos_profile;
-    bool has_introspection;
     bool registered_in_graph;
-    rmw_hdds_codec_kind_t codec_kind;
-    size_t raw_message_size;  // size_of from introspection, 0 if unknown
 } rmw_hdds_publisher_impl_t;
 
 typedef struct rmw_hdds_service_impl {
@@ -407,8 +385,13 @@ typedef struct rmw_hdds_client_impl {
     bool response_registered_in_graph;
     rmw_event_callback_t response_callback;
     const void* response_user_data;
+    /* The request writer's real GUID (hdds_writer_guid); its pubiid is a
+       64-bit hash of it, carried in the IB16 request prefix. */
     int8_t writer_guid[16];
-    int64_t next_sequence;
+    uint64_t pubiid;
+    /* The reply reader's real GUID (hdds_reader_guid): the identity a
+       reply carries for an OOB request. */
+    uint8_t reply_reader_guid[16];
 } rmw_hdds_client_impl_t;
 
 // Forward declaration (defined in ffi.h / Rust FFI).

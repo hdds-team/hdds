@@ -39,8 +39,7 @@ guard_handle_from_data(const rmw_guard_condition_t * guard_condition)
     return impl->handle;
   }
 
-  /* Fallback for guard conditions backed directly by a native pointer (graph guard). */
-  return (const struct HddsGuardCondition *)guard_condition->data;
+  return NULL;
 }
 
 rmw_guard_condition_t *
@@ -108,8 +107,6 @@ rmw_destroy_guard_condition(rmw_guard_condition_t * guard_condition)
     if (impl->magic == RMW_HDDS_GUARD_MAGIC) {
       handle = impl->handle;
       allocator.deallocate(impl, allocator.state);
-    } else {
-      handle = (const struct HddsGuardCondition *)guard_condition->data;
     }
   }
 

@@ -186,6 +186,7 @@ fn handler_on(
         transport,
         Arc::new(ReliableMetrics::new()),
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(RtpsEndpointContext {
                 guid_prefix: [0x30; 12],
                 reader_entity_id: [0; 4],
@@ -201,6 +202,7 @@ fn handler_on(
                     .expect("DEFAULT_FRAGMENT_SIZE fits u16"),
             )),
             discovery_fsm: None,
+            recorded_family: Default::default(),
         },
     );
     (lease, handler)
@@ -926,6 +928,7 @@ fn a_fragment_request_for_a_change_a_reader_is_not_owed_is_refused() {
         Arc::new(ReliableMetrics::new()),
         WRITER_EID,
         RetransmitCfg {
+            service: false,
             rtps_endpoint: None,
             endpoint_registry: None,
             canonical_encapsulation_kind: 0x0007,
@@ -935,6 +938,7 @@ fn a_fragment_request_for_a_change_a_reader_is_not_owed_is_refused() {
                     .expect("DEFAULT_FRAGMENT_SIZE fits u16"),
             )),
             discovery_fsm: None,
+            recorded_family: Default::default(),
         },
     );
     assert!(

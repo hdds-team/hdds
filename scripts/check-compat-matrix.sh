@@ -29,7 +29,7 @@ cd "$(dirname "$0")/.."
 DOC="docs/compatibility.md"
 CODEGEN_RS="crates/hdds/src/codegen.rs"
 MANIFEST="Cargo.toml"
-TABLE_KEY="1.5.0"
+TABLE_KEY="1.5.1"
 
 fail=0
 note() { printf 'FAIL: %s\n' "$1" >&2; fail=1; }

@@ -1,14 +1,14 @@
 ---
 title: C++ API
-description: HDDS C++ SDK reference (v1.5.0)
+description: HDDS C++ SDK reference (v1.5.1)
 ---
 
 # C++ API Reference
 
 HDDS provides a modern C++ SDK with RAII wrappers around the C FFI layer. The API uses C++17 features for safe, idiomatic usage.
 
-:::info Version 1.5.0
-This documents the 1.5.0 API. Listeners are provided by `hdds_listener.hpp`. Writers expose instance management (`register_instance`, `dispose`, `unregister_instance`). Content-filtered topics are not wrapped by the C++ SDK; they are available through the [C API](./c.md).
+:::info Version 1.5.1
+This documents the 1.5.1 API. Listeners are provided by `hdds_listener.hpp`. Writers expose instance management (`register_instance`, `dispose`, `unregister_instance`). Content-filtered topics are not wrapped by the C++ SDK; they are available through the [C API](./c.md).
 :::
 
 ## Installation
@@ -453,6 +453,56 @@ if (sample) {
 }
 ```
 
+### Keyed Readers
+
+`create_reader<T>()` returns a keyed reader when `T` is a keyed type: a type that provides
+`hdds_has_key()`, `hdds_compute_key()` and `encode_key_cdr2_le()` (what `hddsgen` generates) and
+whose `hdds_has_key()` returns `true`. Nothing changes in your code. A keyed reader keeps its
+history per instance (a KEEP_LAST depth of 1 delivers every instance), where a reader that is
+not keyed keeps a single history for the topic. The choice is made by both overloads of
+`create_reader<T>()` on `Participant` and on `Subscriber`; for a type that also provides
+`decode_by_encapsulation`, the reader requests XCDR as well as XCDR2, as `create_reader_raw_decoding_xcdr1` does.
+
+```cpp
+// Temperature has @key members: this is a keyed reader
+auto reader = participant.create_reader<Temperature>("sensors/temp", qos);
+while (auto msg = reader.take()) {
+    // one history per sensor_id
+}
+```
+
+The raw creation functions are on `Participant` and on `Subscriber`:
+
+```cpp
+std::unique_ptr<DataReader> create_keyed_reader_raw(
+    const std::string& topic_name, const QoS* qos, const char* type_name = nullptr);
+
+std::unique_ptr<DataReader> create_keyed_reader_raw_decoding_xcdr1(
+    const std::string& topic_name, const QoS* qos, const char* type_name = nullptr);
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `topic_name` | Topic name. |
+| `qos` | `nullptr` for the default QoS. |
+| `type_name` | `nullptr`: the topic's type name. Otherwise the reader announces this name. |
+
+Both return the `DataReader` in a `std::unique_ptr` and throw `hdds::Error` when the
+participant or subscriber has been destroyed or the C layer cannot create the reader;
+the `_decoding_xcdr1` form also throws when it cannot build the QoS or set its data
+representation.
+`create_keyed_reader_raw_decoding_xcdr1` requests XCDR and XCDR2, unless `qos` sets a
+data representation of its own, which is kept. A keyed raw reader takes with `take_raw()` or
+`take_raw_sample()`, like any raw reader.
+
+**Limit.** These readers have no type description. `Participant::create_reader<T>()` and `Participant::create_keyed_reader_raw*` call `hdds_reader_create_keyed`; `Subscriber::create_reader<T>()` and `Subscriber::create_keyed_reader_raw*` call `hdds_subscriber_create_reader_keyed`. A reader created by either separates instances only when the writer sends `PID_KEY_HASH`. A sample without it is filed under a single instance, so the samples of every instance share one history. The C++ SDK has no function that creates a reader from a description; that is `hdds_reader_create_keyed_with_type` in the [C API](./c.md#keyed-readers).
+
+The C++ SDK exposes neither the instance handle nor the instance state of a sample: `take()`,
+`take_raw()` and `take_raw_sample()` return the body (and, for `take_raw_sample()`, its
+encapsulation identifier) and nothing else. `c_handle()` returns the underlying
+`HddsDataReader*`, the handle type taken by the C functions that report them; see
+[Keyed Readers](./c.md#keyed-readers) in the C API.
+
 ## WaitSet
 
 Event-driven waiting for data availability.
@@ -642,7 +692,7 @@ try {
 
 ## Publisher / Subscriber
 
-Optional grouping for writers and readers. Publisher and Subscriber support both typed and raw APIs, just like Participant:
+Optional grouping for writers and readers. Publisher and Subscriber support both typed and raw APIs, just like Participant. `Subscriber::create_reader<T>()` creates a keyed reader for a keyed type, and `Subscriber` has `create_keyed_reader_raw` and `create_keyed_reader_raw_decoding_xcdr1` (see [Keyed Readers](#keyed-readers)):
 
 ```cpp
 // Create a publisher and a subscriber (QoS argument optional)
@@ -795,7 +845,7 @@ hddsgen gen cpp Temperature.idl --fastdds-compat -o Temperature.hpp
 Install `hddsgen` 2.0 or later from source (the `hddsgen` crate on crates.io stops at 1.0.12; it requires the Rust toolchain):
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen
 hddsgen --version
 ```
@@ -975,7 +1025,7 @@ An unset member is not installed, so its status is not reported (an unset
 
 ### ReaderListener
 
-Base class for DataReader event callbacks. Override the methods you need; unoverridden methods are no-ops. Install it with shared ownership, `hdds::set_listener(reader, std::make_shared<MyListener>())`: the reader keeps it alive. Every method is installed (an override cannot be detected), so this listener consumes SAMPLE_REJECTED. `on_sample_lost` is never called: the core does not raise SAMPLE_LOST.
+Base class for DataReader event callbacks. Override the methods you need; unoverridden methods are no-ops. Install it with shared ownership, `hdds::set_listener(reader, std::make_shared<MyListener>())`: the reader keeps it alive. Every method is installed (an override cannot be detected), so this listener consumes SAMPLE_REJECTED and SAMPLE_LOST. `on_sample_lost` is called when the reader counts samples as lost, with the total count and the change since the last report.
 
 ```cpp
 class hdds::ReaderListener {
@@ -1220,13 +1270,12 @@ int main() {
 - A caller-owned listener (raw pointer) must outlive its installation.
 :::
 
-## Current Limitations (v1.5.0)
+## Current Limitations (v1.5.1)
 
 | Limitation | Description |
 |------------|-------------|
-| `on_sample_lost` | Never called: the core does not raise SAMPLE_LOST. |
 | DSCP | No C++ binding for per-participant DSCP; use the `HDDS_DSCP` environment variable. |
-| `SampleInfo` | `take()` returns the sample only (`std::optional<T>`); there is no `SampleInfo` object. `take_raw_sample()` reports the encapsulation identifier. |
+| `SampleInfo` | `take()` returns the sample only (`std::optional<T>`); there is no `SampleInfo` object, so the instance handle and the instance state of a sample of a keyed reader are not available. `take_raw_sample()` reports the encapsulation identifier. |
 | Content-filtered topics | Not wrapped by the C++ SDK; the C API has `hdds_create_content_filtered_topic`. |
 
 ## Next Steps

@@ -83,6 +83,11 @@ const LIFECYCLE_MASK: u16 = 0x30;
 /// metadata side table. The extra flag bit fits the entry's existing padding.
 const GENERATION_COUNTS_FLAG: u16 = 0x100;
 
+/// The entry's payload is a service frame (`dds::service_frame`) rather than
+/// a plain CDR body. Intra-process only: a local reader of a service writer
+/// accepts the entry of its own framing and no other.
+const SERVICE_FRAME_FLAG: u16 = 0x200;
+
 /// Entry in a SPSC ring (sequence + slab handle + length + flags + timestamp
 /// + CDR version selected at the write side per DDS-XTypes v1.3 sec. 7.6.3.1).
 ///
@@ -196,6 +201,20 @@ impl IndexEntry {
     #[inline]
     pub fn is_exclusive(self) -> bool {
         (self.flags & EXCLUSIVE_FLAG) != 0
+    }
+
+    /// Tag this entry's payload as a service frame. Must be called BEFORE the
+    /// entry is pushed.
+    #[inline]
+    pub(crate) fn set_service_frame(&mut self) {
+        self.flags |= SERVICE_FRAME_FLAG;
+    }
+
+    /// Whether this entry's payload is a service frame (see
+    /// `SERVICE_FRAME_FLAG`).
+    #[inline]
+    pub(crate) fn is_service_frame(self) -> bool {
+        (self.flags & SERVICE_FRAME_FLAG) != 0
     }
 
     /// Tag `timestamp_ns` as a true SOURCE timestamp (see

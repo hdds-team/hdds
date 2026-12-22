@@ -13,9 +13,13 @@ use hdds::{Error, Participant};
 const ALLOW: &str = "HDDS_SOURCE_ALLOW";
 const DENY: &str = "HDDS_SOURCE_DENY";
 
-fn build() -> Result<(), Error> {
+/// The last case of this test builds a participant that SUCCEEDS, so it
+/// binds the RTPS ports of its domain: the domain is leased by the caller
+/// and passed in, never written as a number the pool can hand to a
+/// concurrent test.
+fn build(domain: u32) -> Result<(), Error> {
     Participant::builder("source-filter-refused")
-        .domain_id(7)
+        .domain_id(domain)
         .build()
         .map(|_| ())
 }
@@ -25,8 +29,8 @@ fn clear() {
     std::env::remove_var(DENY);
 }
 
-fn assert_refused(var: &str) {
-    match build() {
+fn assert_refused(domain: u32, var: &str) {
+    match build(domain) {
         Err(Error::Config(message)) => {
             assert!(
                 message.contains("source filtering is not supported in this release"),
@@ -43,19 +47,20 @@ fn assert_refused(var: &str) {
 fn a_source_filter_in_the_environment_refuses_participant_creation() {
     std::env::set_var("HDDS_INTERFACE", "127.0.0.1");
     clear();
+    let domain = hdds::test_support::domains::unique_domain();
 
     std::env::set_var(DENY, "10.0.0.99/32");
-    assert_refused(DENY);
+    assert_refused(domain.id(), DENY);
     clear();
 
     std::env::set_var(ALLOW, "10.0.0.0/8");
-    assert_refused(ALLOW);
+    assert_refused(domain.id(), ALLOW);
     clear();
 
     // An empty value is unset, and with neither variable the build succeeds.
     std::env::set_var(ALLOW, "");
     std::env::set_var(DENY, "");
-    let accepted = build();
+    let accepted = build(domain.id());
     clear();
     assert!(
         accepted.is_ok(),

@@ -36,7 +36,7 @@ module fleet {
 The combination of `robot_id` + `zone_id` forms the instance key.
 
 Generate the Rust types with `hddsgen` (built from the separate `hdds_gen`
-repository: `git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen`):
+repository: `git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen`):
 
 ```bash
 hddsgen gen rust Robot.idl -o src/robot.rs

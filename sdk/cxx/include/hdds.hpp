@@ -678,6 +678,26 @@ public:
         const char* type_name = nullptr);
 
     /**
+     * @brief Create a keyed raw DataReader: the reader side of
+     * create_keyed_writer_raw, WITH_KEY on the wire. `type_name` NULL: the
+     * topic's type name. `qos` NULL: the default QoS. create_reader<T>() uses
+     * it for a type with hdds_has_key().
+     */
+    std::unique_ptr<DataReader> create_keyed_reader_raw(
+        const std::string& topic_name,
+        const QoS* qos,
+        const char* type_name = nullptr);
+
+    /**
+     * @brief create_keyed_reader_raw that requests XCDR as well as XCDR2, as
+     * create_reader_raw_decoding_xcdr1 does (for decode_by_encapsulation types).
+     */
+    std::unique_ptr<DataReader> create_keyed_reader_raw_decoding_xcdr1(
+        const std::string& topic_name,
+        const QoS* qos,
+        const char* type_name = nullptr);
+
+    /**
      * @brief Create a Publisher with default QoS
      */
     std::unique_ptr<Publisher> create_publisher();
@@ -1762,6 +1782,20 @@ public:
                                                                  const char* type_name = nullptr);
 
     /**
+     * @brief Create a keyed raw DataReader from this Subscriber:
+     * WITH_KEY on the wire. `type_name` NULL: the topic's type name.
+     * Used by create_reader<T>() for a type with hdds_has_key().
+     */
+    std::unique_ptr<DataReader> create_keyed_reader_raw(const std::string& topic_name,
+                                                        const QoS* qos,
+                                                        const char* type_name = nullptr);
+
+    /** @brief create_keyed_reader_raw that requests XCDR as well as XCDR2. */
+    std::unique_ptr<DataReader> create_keyed_reader_raw_decoding_xcdr1(const std::string& topic_name,
+                                                                       const QoS* qos,
+                                                                       const char* type_name = nullptr);
+
+    /**
      * @brief Open an access bracket (DDS v1.4 Sec.2.2.2.5.2.8)
      *
      * When this Subscriber's PRESENTATION access scope is GROUP, its readers
@@ -1875,6 +1909,16 @@ TypedDataReader<T> Participant::create_reader(
         detail::has_decode_cdr2_le<T>::value,
         "T must provide decode_cdr2_le(const uint8_t*, size_t) -> int. "
         "Generate your type with: hddsgen gen cpp MyType.idl -o MyType.hpp");
+    // A keyed type (hddsgen hdds_has_key) gets the keyed C reader.
+    if constexpr (detail::has_hdds_key<T>::value) {
+        if (T::hdds_has_key()) {
+            if constexpr (detail::has_decode_by_encapsulation<T>::value) {
+                return TypedDataReader<T>(create_keyed_reader_raw_decoding_xcdr1(topic_name, nullptr, detail::type_name_of<T>()));
+            } else {
+                return TypedDataReader<T>(create_keyed_reader_raw(topic_name, nullptr, detail::type_name_of<T>()));
+            }
+        }
+    }
     if constexpr (detail::has_decode_by_encapsulation<T>::value) {
         return TypedDataReader<T>(create_reader_raw_decoding_xcdr1(topic_name, nullptr, detail::type_name_of<T>()));
     } else {
@@ -1890,6 +1934,16 @@ TypedDataReader<T> Participant::create_reader(
         detail::has_decode_cdr2_le<T>::value,
         "T must provide decode_cdr2_le(const uint8_t*, size_t) -> int. "
         "Generate your type with: hddsgen gen cpp MyType.idl -o MyType.hpp");
+    // A keyed type (hddsgen hdds_has_key) gets the keyed C reader.
+    if constexpr (detail::has_hdds_key<T>::value) {
+        if (T::hdds_has_key()) {
+            if constexpr (detail::has_decode_by_encapsulation<T>::value) {
+                return TypedDataReader<T>(create_keyed_reader_raw_decoding_xcdr1(topic_name, &qos, detail::type_name_of<T>()));
+            } else {
+                return TypedDataReader<T>(create_keyed_reader_raw(topic_name, &qos, detail::type_name_of<T>()));
+            }
+        }
+    }
     if constexpr (detail::has_decode_by_encapsulation<T>::value) {
         return TypedDataReader<T>(create_reader_raw_decoding_xcdr1(topic_name, &qos, detail::type_name_of<T>()));
     } else {
@@ -1941,6 +1995,16 @@ TypedDataReader<T> Subscriber::create_reader(
         detail::has_decode_cdr2_le<T>::value,
         "T must provide decode_cdr2_le(const uint8_t*, size_t) -> int. "
         "Generate your type with: hddsgen gen cpp MyType.idl -o MyType.hpp");
+    // A keyed type (hddsgen hdds_has_key) gets the keyed C reader.
+    if constexpr (detail::has_hdds_key<T>::value) {
+        if (T::hdds_has_key()) {
+            if constexpr (detail::has_decode_by_encapsulation<T>::value) {
+                return TypedDataReader<T>(create_keyed_reader_raw_decoding_xcdr1(topic_name, nullptr, detail::type_name_of<T>()));
+            } else {
+                return TypedDataReader<T>(create_keyed_reader_raw(topic_name, nullptr, detail::type_name_of<T>()));
+            }
+        }
+    }
     if constexpr (detail::has_decode_by_encapsulation<T>::value) {
         return TypedDataReader<T>(create_reader_raw_decoding_xcdr1(topic_name, nullptr, detail::type_name_of<T>()));
     } else {
@@ -1956,6 +2020,16 @@ TypedDataReader<T> Subscriber::create_reader(
         detail::has_decode_cdr2_le<T>::value,
         "T must provide decode_cdr2_le(const uint8_t*, size_t) -> int. "
         "Generate your type with: hddsgen gen cpp MyType.idl -o MyType.hpp");
+    // A keyed type (hddsgen hdds_has_key) gets the keyed C reader.
+    if constexpr (detail::has_hdds_key<T>::value) {
+        if (T::hdds_has_key()) {
+            if constexpr (detail::has_decode_by_encapsulation<T>::value) {
+                return TypedDataReader<T>(create_keyed_reader_raw_decoding_xcdr1(topic_name, &qos, detail::type_name_of<T>()));
+            } else {
+                return TypedDataReader<T>(create_keyed_reader_raw(topic_name, &qos, detail::type_name_of<T>()));
+            }
+        }
+    }
     if constexpr (detail::has_decode_by_encapsulation<T>::value) {
         return TypedDataReader<T>(create_reader_raw_decoding_xcdr1(topic_name, &qos, detail::type_name_of<T>()));
     } else {

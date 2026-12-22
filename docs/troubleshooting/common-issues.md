@@ -386,7 +386,7 @@ sudo iptables -A INPUT -p udp --dport 17900:18149 -j ACCEPT
 
 ```bash
 # The command is `hddsgen`, from the separate hdds_gen repository
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen
 hddsgen --version     # 2.0 or later for HDDS 1.5
 # (crates.io `hdds-gen` is a different tool)

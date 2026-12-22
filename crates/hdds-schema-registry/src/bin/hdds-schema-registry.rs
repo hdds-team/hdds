@@ -20,6 +20,7 @@ use hdds_schema_registry::{router, ServerState};
 
 #[derive(Parser, Debug)]
 #[command(name = "hdds-schema-registry", about = "HDDS schema registry server")]
+#[command(version)]
 struct Args {
     /// Address to bind. Defaults to loopback.
     #[arg(long, default_value = "127.0.0.1")]

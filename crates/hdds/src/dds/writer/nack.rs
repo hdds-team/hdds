@@ -186,7 +186,25 @@ pub(super) fn user_data_change_packet(
     source_ts: (u32, u32),
     spec: bool,
 ) -> Vec<u8> {
-    user_data_change_packet_form(ctx, topic, change, source_ts, GroupForm::of_spec(spec))
+    user_data_change_packet_form(
+        ctx,
+        topic,
+        change,
+        false,
+        source_ts,
+        GroupForm::of_spec(spec),
+    )
+}
+
+/// Whether journaled change `payload` is sent as DATA_FRAG: a service frame by
+/// the sample its packet carries (`service_frame_needs_fragments`), any other
+/// payload by its own length.
+pub(super) fn change_needs_fragments(service: bool, payload: &[u8]) -> bool {
+    if service {
+        builder::service_frame_needs_fragments(payload)
+    } else {
+        builder::should_fragment(payload.len())
+    }
 }
 
 /// `user_data_change_packet` for a reader of `form` (plain included).
@@ -194,9 +212,22 @@ pub(super) fn user_data_change_packet_form(
     ctx: builder::RtpsEndpointContext,
     topic: &str,
     change: &CachedChange,
+    service: bool,
     source_ts: (u32, u32),
     form: GroupForm,
 ) -> Vec<u8> {
+    // A service sample is repaired as it was sent: its journaled frame, as one
+    // DATA with the identity the frame carries.
+    if service {
+        return builder::build_service_data_packet(
+            &ctx,
+            topic,
+            change.seq,
+            &change.payload,
+            change.metadata.cdr_version,
+            source_ts,
+        );
+    }
     let (coherent_sn, group_sn, group_tag) =
         member_group_args(form.for_change(change.group.is_some()), change);
     builder::build_data_packet_grouped_ts(
@@ -359,6 +390,25 @@ pub(super) fn reader_form(fsm: Option<&DiscoveryFsm>, reader_guid: Option<[u8; 1
     }
 }
 
+/// `packet` (one RTPS message: its header, then submessages) with an INFO_DST
+/// naming the participant `dst` placed right after the header, so the
+/// submessages that follow are addressed to that participant's readers
+/// (RTPS 2.5 8.3.8.8). A GAP for one reader needs it on a peer that does not
+/// default the destination prefix.
+pub(super) fn addressed_to(packet: &[u8], dst: [u8; 12]) -> Vec<u8> {
+    const RTPS_HEADER_LEN: usize = 20;
+    if packet.len() < RTPS_HEADER_LEN {
+        return Vec::new();
+    }
+    let info_dst = crate::protocol::dialect::get_encoder(crate::protocol::dialect::Dialect::Hybrid)
+        .build_info_dst(&dst);
+    let mut out = Vec::with_capacity(packet.len() + info_dst.len());
+    out.extend_from_slice(&packet[..RTPS_HEADER_LEN]);
+    out.extend_from_slice(&info_dst);
+    out.extend_from_slice(&packet[RTPS_HEADER_LEN..]);
+    out
+}
+
 /// The GAP that retires the close SN `seq` for a plain reader: the
 /// single-SN form of the InterCOM retirement GAP (gapStart = seq, gap list
 /// based at seq + 1, empty bitmap). Empty when `seq` cannot be retired.
@@ -480,6 +530,9 @@ pub(super) fn track_reader_proxy(
 /// Grouping these three fields keeps each handler constructor within the
 /// 7-argument clippy limit while adding the new `endpoint_registry`.
 pub(super) struct RetransmitCfg {
+    /// Whether the writer is a ROS 2 service endpoint: its repairs are filtered
+    /// by the family of the requesting reader.
+    pub service: bool,
     /// RTPS endpoint context (GUID prefix, entity IDs, encapsulation kind).
     pub rtps_endpoint: Option<crate::protocol::builder::RtpsEndpointContext>,
     /// Per-reader unicast locator table (from SEDP discovery).
@@ -510,6 +563,21 @@ pub(super) struct RetransmitCfg {
     /// form; when `None` (or the vendor is unresolved) ECS repairs are
     /// dropped, never guessed. Unused by the fragment-level handler.
     pub discovery_fsm: Option<Arc<DiscoveryFsm>>,
+    /// The wire family each reader of a service writer was matched with,
+    /// set once the writer has its match entry (`RecordedFamily`). A repair
+    /// of a service sample follows it, never the reader's vendor: a reader
+    /// with no record is sent nothing. Unused by a plain writer.
+    pub recorded_family: Arc<std::sync::OnceLock<super::runtime::RecordedFamily>>,
+}
+
+/// The wire family `reader` was matched with, from a writer's record; `None`
+/// for a reader that is unnamed or has no record (the record is not set yet).
+pub(super) fn recorded_service_family(
+    record: &std::sync::OnceLock<super::runtime::RecordedFamily>,
+    reader: Option<[u8; 16]>,
+) -> Option<u8> {
+    let reader = reader?;
+    record.get().and_then(|family_of| family_of(&reader))
 }
 
 /// Participant GUID (12-byte prefix + `RTPS_ENTITYID_PARTICIPANT`) of an
@@ -807,6 +875,8 @@ pub(super) fn build_ecs_repair_packet_form(
 
 pub(super) struct WriterNackHandler {
     topic: String,
+    /// Whether the writer is a ROS 2 service endpoint (see `RetransmitCfg`).
+    service: bool,
     cache: Arc<HistoryCache>,
     transport: Arc<UdpTransport>,
     metrics: Arc<ReliableMetrics>,
@@ -822,6 +892,8 @@ pub(super) struct WriterNackHandler {
     frag_route: Arc<super::frag_route::FragRouteProfile>,
     /// See `RetransmitCfg::discovery_fsm` (ECS close repair only).
     discovery_fsm: Option<Arc<DiscoveryFsm>>,
+    /// See `RetransmitCfg::recorded_family`.
+    recorded_family: Arc<std::sync::OnceLock<super::runtime::RecordedFamily>>,
     #[cfg(test)]
     before_ack_apply: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -841,10 +913,12 @@ impl WriterNackHandler {
             metrics,
             gap_tx: Mutex::new(GapTx::new()),
             rtps_endpoint: cfg.rtps_endpoint,
+            service: cfg.service,
             endpoint_registry: cfg.endpoint_registry,
             ack_track: cfg.ack_track,
             frag_route: cfg.frag_route,
             discovery_fsm: cfg.discovery_fsm,
+            recorded_family: cfg.recorded_family,
             #[cfg(test)]
             before_ack_apply: None,
         }
@@ -942,8 +1016,12 @@ impl WriterNackHandler {
     /// governance refuses an unauthenticated participant on it, and anyone
     /// may listen on a group (`runtime::multicast_fallback_closed`, DDS
     /// Security v1.1 Sec.8.8.2.2, 8.8.7.1).
+    ///
+    /// Never for a service writer: a service sample goes to the reader that
+    /// asked, and a group reaches readers of the other wire family.
     fn multicast_open(&self, group: bool) -> bool {
-        !self.cache.wire_windows.is_group()
+        !self.service
+            && !self.cache.wire_windows.is_group()
             && super::runtime::multicasts(group, self.discovery_fsm.as_deref())
             && !self.multicast_closed()
     }
@@ -1421,7 +1499,19 @@ impl WriterNackHandler {
         let (owed_ranges, not_owed) = split_at_watermark(missing_ranges, not_owed_through);
         let nack = NackMsg::new(owed_ranges);
 
-        let (retransmits, gaps, not_owed_gaps) = {
+        // A service sample is repaired in the family the reader was matched
+        // with (its record, never its vendor). A reader with no record is sent
+        // nothing at all and nothing runs for it.
+        let service_family = if self.service {
+            let Some(family) = recorded_service_family(&self.recorded_family, resolved_guid) else {
+                return;
+            };
+            Some(family)
+        } else {
+            None
+        };
+
+        let (retransmits, gaps, not_owed_gaps, service_gaps) = {
             let mut gap_tx = match self.gap_tx.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -1453,7 +1543,23 @@ impl WriterNackHandler {
             let not_owed_gaps = gap_tx.build_gap_from_sequences(&not_owed);
             let mut handler = WriterRetransmitHandler::new(&self.cache, &mut gap_tx, &self.metrics);
             let (retransmits, gaps) = handler.on_nack(&nack);
-            (retransmits, gaps, not_owed_gaps)
+            // A sample of the other wire family is not this reader's: it is not
+            // repaired, and the reader gets a GAP for its SN the way it gets one
+            // for a change it is not owed (no data, unicast only).
+            match service_family {
+                Some(family) => {
+                    let (retransmits, other_family): (Vec<_>, Vec<_>) =
+                        retransmits.into_iter().partition(|change| {
+                            crate::dds::service_frame::family_of_frame(&change.payload)
+                                == Some(family)
+                        });
+                    let other_family_sns: Vec<u64> =
+                        other_family.iter().map(|change| change.seq).collect();
+                    let service_gaps = gap_tx.build_gap_from_sequences(&other_family_sns);
+                    (retransmits, gaps, not_owed_gaps, service_gaps)
+                }
+                None => (retransmits, gaps, not_owed_gaps, Vec::new()),
+            }
         };
 
         log::debug!(
@@ -1506,7 +1612,7 @@ impl WriterNackHandler {
                 change.metadata.source_ts
             };
             // Check if payload needs fragmentation (same threshold as write())
-            if builder::should_fragment(payload.len()) {
+            if change_needs_fragments(self.service, payload) {
                 // Large payload: retransmit as DATA_FRAG packets, the
                 // first carrying the change's coherent-set and GROUP inline
                 // QoS in the form this reader received live
@@ -1536,17 +1642,29 @@ impl WriterNackHandler {
                     } else {
                         self.frag_route.fragment_size()
                     });
-                    let frag_packets = change_frag_packets_form(
-                        &ctx,
-                        &self.topic,
-                        seq,
-                        payload,
-                        &change.metadata,
-                        change.group.as_ref(),
-                        fragment_size,
-                        source_ts,
-                        form,
-                    );
+                    let frag_packets = if self.service {
+                        builder::build_service_data_frag_packets_ts(
+                            &ctx,
+                            &self.topic,
+                            seq,
+                            payload,
+                            fragment_size,
+                            change.metadata.cdr_version,
+                            source_ts,
+                        )
+                    } else {
+                        change_frag_packets_form(
+                            &ctx,
+                            &self.topic,
+                            seq,
+                            payload,
+                            &change.metadata,
+                            change.group.as_ref(),
+                            fragment_size,
+                            source_ts,
+                            form,
+                        )
+                    };
                     log::debug!(
                         "[writer] Retransmitting seq {} as {} DATA_FRAG packets ({} bytes)",
                         seq,
@@ -1556,7 +1674,9 @@ impl WriterNackHandler {
                     // Not to a group anyone may listen on, for a protected
                     // topic: the per-reader leg below instead.
                     let mcast_dest = self.frag_route.multicast_dest().filter(|_| {
-                        !self.multicast_closed() && !self.cache.wire_windows.is_group()
+                        !self.service
+                            && !self.multicast_closed()
+                            && !self.cache.wire_windows.is_group()
                     });
                     for packet in frag_packets {
                         // Dialect-gated large-payload route: DATA_FRAG
@@ -1606,7 +1726,14 @@ impl WriterNackHandler {
                     // repair carries the same PID_KEY_HASH as the original
                     // live send (RTPS v2.5 SS9.6.4.8; a receiver may gate
                     // per-instance delivery on it).
-                    user_data_change_packet_form(ctx, &self.topic, &change, source_ts, form)
+                    user_data_change_packet_form(
+                        ctx,
+                        &self.topic,
+                        &change,
+                        self.service,
+                        source_ts,
+                        form,
+                    )
                 } else {
                     builder::build_data_packet(&self.topic, seq, payload)
                 };
@@ -1689,6 +1816,28 @@ impl WriterNackHandler {
                     }
                 }
                 _ => log::debug!("[writer] not-owed GAP not sent: no unicast locator"),
+            }
+        }
+
+        // The GAPs of other-family service samples name the NACKing reader: each
+        // carries an INFO_DST with that reader's participant (`addressed_to`).
+        for gap in service_gaps {
+            let packet = builder::build_gap_packet(&gap.encode_cdr2_le(), gap_prefix);
+            match (unicast_dest, resolved_guid) {
+                (Some(addr), Some(reader)) if !packet.is_empty() => {
+                    let mut participant = [0u8; 12];
+                    participant.copy_from_slice(&reader[..12]);
+                    let packet = addressed_to(&packet, participant);
+                    match addr.send(&self.cache.wire_windows, &self.transport, &packet) {
+                        Ok(_) => {
+                            let listed =
+                                u64::try_from(gap.gap_list().iter().count()).unwrap_or(u64::MAX);
+                            self.metrics.record_gap(listed.saturating_add(1));
+                        }
+                        Err(e) => log::debug!("[writer] service GAP to {} failed: {}", addr, e),
+                    }
+                }
+                _ => log::debug!("[writer] service GAP not sent: no unicast locator"),
             }
         }
     }
@@ -1835,12 +1984,60 @@ pub(super) struct WriterNackFragHandler {
     /// through it for fragments of a change it may not be owed (see
     /// `split_at_watermark`).
     ack_track: Option<AckTrack>,
+    /// Whether the writer is a ROS 2 service endpoint: the fragments of a
+    /// sample go only to a reader of the sample's wire family, and a reader of
+    /// the other family is answered with a GAP.
+    service: bool,
+    /// See `RetransmitCfg::recorded_family`.
+    recorded_family: Arc<std::sync::OnceLock<super::runtime::RecordedFamily>>,
 }
 
 impl WriterNackFragHandler {
-    /// As `WriterNackHandler::multicast_open`.
+    /// Answer a NACK_FRAG for change `writer_sn` with a GAP that names `guid`
+    /// alone, by unicast only: the change is not this reader's.
+    fn answer_with_gap(
+        &self,
+        guid: [u8; 16],
+        writer_sn: u64,
+        unicast_dest: Option<ReaderDestination>,
+    ) {
+        let prefix = self
+            .rtps_endpoint
+            .map(|ctx| ctx.guid_prefix)
+            .unwrap_or([0u8; 12]);
+        let gap = builder::build_gap_packet_from_parts(
+            &reader_entity_id_of(guid),
+            &self.writer_entity_id,
+            writer_sn,
+            writer_sn.saturating_add(1),
+            &[],
+            prefix,
+        );
+        // A service writer's GAP names its reader: INFO_DST first.
+        let gap = if self.service {
+            let mut participant = [0u8; 12];
+            participant.copy_from_slice(&guid[..12]);
+            addressed_to(&gap, participant)
+        } else {
+            gap
+        };
+        log::debug!(
+            "[writer] NACK_FRAG for seq {} answered with a GAP",
+            writer_sn
+        );
+        if let (false, Some(addr)) = (gap.is_empty(), unicast_dest) {
+            self.metrics.record_gap(1);
+            if let Err(e) = addr.send(&self.cache.wire_windows, &self.transport, &gap) {
+                log::debug!("[writer] NACK_FRAG GAP send failed: {}", e);
+            }
+        }
+    }
+
+    /// As `WriterNackHandler::multicast_open`, and never for a service
+    /// writer: a service sample goes to the reader that asked.
     fn multicast_open(&self, group: bool) -> bool {
-        !self.cache.wire_windows.is_group()
+        !self.service
+            && !self.cache.wire_windows.is_group()
             && super::runtime::multicasts(group, self.discovery_fsm.as_deref())
             && !self.multicast_closed()
     }
@@ -1870,6 +2067,8 @@ impl WriterNackFragHandler {
             frag_route: cfg.frag_route,
             discovery_fsm: cfg.discovery_fsm,
             ack_track: cfg.ack_track,
+            service: cfg.service,
+            recorded_family: cfg.recorded_family,
         }
     }
 
@@ -1994,30 +2193,24 @@ impl NackFragHandler for WriterNackFragHandler {
             );
             return;
         }
-        if let Some(guid) = reader_guid.filter(|g| !self.owes(*g, writer_sn)) {
-            let prefix = self
-                .rtps_endpoint
-                .map(|ctx| ctx.guid_prefix)
-                .unwrap_or([0u8; 12]);
-            let gap = builder::build_gap_packet_from_parts(
-                &reader_entity_id_of(guid),
-                &self.writer_entity_id,
-                writer_sn,
-                writer_sn.saturating_add(1),
-                &[],
-                prefix,
-            );
-            log::debug!(
-                "[writer] NACK_FRAG for seq {} from a reader not owed it: GAP",
-                writer_sn
-            );
-            // Unicast only, as on the ACKNACK door: this GAP names one reader.
-            if let (false, Some(addr)) = (gap.is_empty(), unicast_dest) {
-                self.metrics.record_gap(1);
-                if let Err(e) = addr.send(&self.cache.wire_windows, &self.transport, &gap) {
-                    log::debug!("[writer] NACK_FRAG GAP send failed: {}", e);
-                }
+        // A service sample is repaired only to a named reader (its family is
+        // that reader's).
+        if self.service && reader_guid.is_none() {
+            return;
+        }
+        // The family a service sample is repaired in is the one the reader was
+        // matched with; a reader with no record is sent nothing.
+        let recorded = if self.service {
+            let recorded = recorded_service_family(&self.recorded_family, reader_guid);
+            if recorded.is_none() {
+                return;
             }
+            recorded
+        } else {
+            None
+        };
+        if let Some(guid) = reader_guid.filter(|g| !self.owes(*g, writer_sn)) {
+            self.answer_with_gap(guid, writer_sn, unicast_dest);
             return;
         }
 
@@ -2055,6 +2248,15 @@ impl NackFragHandler for WriterNackFragHandler {
         };
         let payload = &change.payload;
 
+        // A service sample of the other wire family is not this reader's: it is
+        // answered with a GAP, never with a fragment.
+        if let (Some(family), Some(guid)) = (recorded, reader_guid) {
+            if crate::dds::service_frame::family_of_frame(payload) != Some(family) {
+                self.answer_with_gap(guid, writer_sn, unicast_dest);
+                return;
+            }
+        }
+
         // Reuse the live write()'s journaled fragment size when known: it
         // is what the reader's reassembly was set up against, and can
         // differ from the CURRENT frag_route.fragment_size() if the
@@ -2075,7 +2277,20 @@ impl NackFragHandler for WriterNackFragHandler {
         } else {
             change.metadata.source_ts
         };
-        let frag_packets = if let Some(ctx) = self.rtps_endpoint {
+        let frag_packets = if let (true, Some(ctx)) = (self.service, self.rtps_endpoint) {
+            builder::build_service_data_frag_packets_ts(
+                &ctx,
+                &self.topic,
+                writer_sn,
+                payload,
+                fragment_size,
+                change.metadata.cdr_version,
+                source_ts,
+            )
+        } else if self.service {
+            // A service frame is built from the endpoint context only.
+            Vec::new()
+        } else if let Some(ctx) = self.rtps_endpoint {
             change_frag_packets_form(
                 &ctx,
                 &self.topic,
@@ -2130,10 +2345,9 @@ impl NackFragHandler for WriterNackFragHandler {
             self.multicast_open(group) && self.transport.send_user_data_multicast(packet).is_ok()
         };
         // The large-payload route's group, not for a protected topic.
-        let route_multicast = self
-            .frag_route
-            .multicast_dest()
-            .filter(|_| !self.multicast_closed() && !self.cache.wire_windows.is_group());
+        let route_multicast = self.frag_route.multicast_dest().filter(|_| {
+            !self.service && !self.multicast_closed() && !self.cache.wire_windows.is_group()
+        });
         let mut sent_count = 0;
         for (frag_num_1based, packet) in (1u32..).zip(frag_packets.iter()) {
             if missing_fragments.contains(&frag_num_1based) {
@@ -2350,6 +2564,7 @@ mod tests {
             transport.clone(),
             metrics,
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: Some(repair_ctx()),
                 endpoint_registry,
                 canonical_encapsulation_kind: 0x0007,
@@ -2359,6 +2574,7 @@ mod tests {
                         .expect("DEFAULT_FRAGMENT_SIZE fits the u16 fragmentSize field"),
                 )),
                 discovery_fsm,
+                recorded_family: Default::default(),
             },
         );
         (handler, transport)
@@ -2466,12 +2682,14 @@ mod tests {
             metrics,
             WRITER_EID,
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: Some(repair_ctx()),
                 endpoint_registry: Some(reg),
                 canonical_encapsulation_kind: 7,
                 ack_track: None,
                 frag_route: handler.frag_route.clone(),
                 discovery_fsm: handler.discovery_fsm.clone(),
+                recorded_family: Default::default(),
             },
         );
         let raw = builder::build_nack_frag_packet(
@@ -3897,6 +4115,7 @@ mod tests {
             transport.clone(),
             Arc::new(ReliableMetrics::new()),
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: None,
                 endpoint_registry: Some(reg),
                 canonical_encapsulation_kind: 0x0007,
@@ -3906,6 +4125,7 @@ mod tests {
                         .expect("DEFAULT_FRAGMENT_SIZE fits the u16 fragmentSize field"),
                 )),
                 discovery_fsm: None,
+                recorded_family: Default::default(),
             },
         );
 
@@ -3958,6 +4178,7 @@ mod tests {
             transport.clone(),
             Arc::new(ReliableMetrics::new()),
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: None,
                 endpoint_registry: Some(reg),
                 canonical_encapsulation_kind: 0x0007,
@@ -3967,6 +4188,7 @@ mod tests {
                         .expect("DEFAULT_FRAGMENT_SIZE fits the u16 fragmentSize field"),
                 )),
                 discovery_fsm: None,
+                recorded_family: Default::default(),
             },
         );
         let reader_a = [0x00, 0x00, 0x10, 0x07];
@@ -4073,6 +4295,7 @@ mod tests {
         endpoint_registry: Option<EndpointRegistry>,
     ) -> RetransmitCfg {
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(repair_ctx()),
             endpoint_registry,
             canonical_encapsulation_kind: 0x0007,
@@ -4082,6 +4305,7 @@ mod tests {
                     .expect("DEFAULT_FRAGMENT_SIZE fits the u16 fragmentSize field"),
             )),
             discovery_fsm: Some(fsm),
+            recorded_family: Default::default(),
         }
     }
 
@@ -5146,12 +5370,14 @@ mod tests {
             metrics.clone(),
             WRITER_EID,
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: handler.rtps_endpoint,
                 endpoint_registry: None,
                 canonical_encapsulation_kind: 0x0007,
                 ack_track: Some(track.clone()),
                 frag_route: handler.frag_route.clone(),
                 discovery_fsm: handler.discovery_fsm.clone(),
+                recorded_family: Default::default(),
             },
         );
         frag.on_nack_frag(&WRITER_EID, 2, &[1], Some(reader_guid()));
@@ -5210,12 +5436,14 @@ mod tests {
             metrics.clone(),
             WRITER_EID,
             RetransmitCfg {
+                service: false,
                 rtps_endpoint: handler.rtps_endpoint,
                 endpoint_registry: None,
                 canonical_encapsulation_kind: 0x0007,
                 ack_track: None,
                 frag_route: handler.frag_route.clone(),
                 discovery_fsm: handler.discovery_fsm.clone(),
+                recorded_family: Default::default(),
             },
         );
         clock.advance(Duration::from_secs(119));
@@ -5276,5 +5504,77 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(*track.lock().unwrap().get(&reader_guid()).unwrap(), 100);
         assert_eq!(metrics.controls_refused(), 1);
+    }
+    /// The multicast fallback of a repair is closed for a service writer: a
+    /// service sample goes to the reader that asked, or nowhere. Both the
+    /// DATA-level and the fragment-level handler.
+    #[test]
+    fn a_service_writers_data_repair_never_opens_the_multicast_fallback() {
+        let domain = unique_domain();
+        let mapping = PortMapping::calculate(domain.id(), 9).expect("port mapping");
+        let transport =
+            Arc::new(UdpTransport::new(domain.id(), 9, mapping).expect("test transport"));
+        let handler_for = |service: bool| {
+            WriterNackHandler::new(
+                "test".to_owned(),
+                test_cache(8),
+                Arc::clone(&transport),
+                Arc::new(ReliableMetrics::new()),
+                RetransmitCfg {
+                    service,
+                    rtps_endpoint: Some(repair_ctx()),
+                    endpoint_registry: None,
+                    canonical_encapsulation_kind: 0x0007,
+                    ack_track: None,
+                    frag_route: Arc::new(super::super::frag_route::FragRouteProfile::new(1024)),
+                    discovery_fsm: None,
+                    recorded_family: Default::default(),
+                },
+            )
+        };
+        assert!(
+            handler_for(false).multicast_open(false),
+            "control: a plain writer's repair may fall back to the group"
+        );
+        assert!(
+            !handler_for(true).multicast_open(false),
+            "a service writer's repair never does"
+        );
+    }
+
+    /// The same for the NACK_FRAG handler.
+    #[test]
+    fn a_service_writers_nack_frag_never_opens_the_multicast_fallback() {
+        let domain = unique_domain();
+        let mapping = PortMapping::calculate(domain.id(), 10).expect("port mapping");
+        let transport =
+            Arc::new(UdpTransport::new(domain.id(), 10, mapping).expect("test transport"));
+        let handler_for = |service: bool| {
+            WriterNackFragHandler::new(
+                "test".to_owned(),
+                test_cache(8),
+                Arc::clone(&transport),
+                Arc::new(ReliableMetrics::new()),
+                WRITER_EID,
+                RetransmitCfg {
+                    service,
+                    rtps_endpoint: Some(repair_ctx()),
+                    endpoint_registry: None,
+                    canonical_encapsulation_kind: 0x0007,
+                    ack_track: None,
+                    frag_route: Arc::new(super::super::frag_route::FragRouteProfile::new(1024)),
+                    discovery_fsm: None,
+                    recorded_family: Default::default(),
+                },
+            )
+        };
+        assert!(
+            handler_for(false).multicast_open(false),
+            "control: a plain writer's NACK_FRAG may fall back to the group"
+        );
+        assert!(
+            !handler_for(true).multicast_open(false),
+            "a service writer's NACK_FRAG never does"
+        );
     }
 }

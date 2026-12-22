@@ -114,6 +114,9 @@ fn destroy(handle: *mut crate::HddsParticipant) {
 
 #[test]
 fn create_with_transport_takes_the_environment_domain() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::create_with_transport_takes_the_environment_domain",
         Some("213"),
@@ -135,6 +138,9 @@ fn create_with_transport_takes_the_environment_domain() {
 
 #[test]
 fn create_with_transport_refuses_a_malformed_environment_domain() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::create_with_transport_refuses_a_malformed_environment_domain",
         Some("2x1"),
@@ -150,6 +156,9 @@ fn create_with_transport_refuses_a_malformed_environment_domain() {
 
 #[test]
 fn create_with_transport_refuses_an_out_of_range_environment_domain() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::create_with_transport_refuses_an_out_of_range_environment_domain",
         Some("233"),
@@ -162,6 +171,9 @@ fn create_with_transport_refuses_an_out_of_range_environment_domain() {
 
 #[test]
 fn config_build_explicit_domain_wins_over_the_environment() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::config_build_explicit_domain_wins_over_the_environment",
         Some("215"),
@@ -180,6 +192,9 @@ fn config_build_explicit_domain_wins_over_the_environment() {
 
 #[test]
 fn config_build_takes_the_environment_domain_when_none_is_set() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::config_build_takes_the_environment_domain_when_none_is_set",
         Some("215"),
@@ -198,6 +213,9 @@ fn config_build_takes_the_environment_domain_when_none_is_set() {
 
 #[test]
 fn config_build_refuses_a_malformed_environment_domain() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::config_build_refuses_a_malformed_environment_domain",
         Some("abc"),
@@ -213,6 +231,9 @@ fn config_build_refuses_a_malformed_environment_domain() {
 
 #[test]
 fn config_build_ignores_a_malformed_environment_when_a_domain_is_set() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     with_env(
         "domain_env_tests::config_build_ignores_a_malformed_environment_when_a_domain_is_set",
         Some("abc"),

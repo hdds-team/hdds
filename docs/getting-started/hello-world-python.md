@@ -21,7 +21,7 @@ native library with Cargo, install the package from the repository with pip
 (a plain setuptools build), and tell it where the library is.
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 
 # 1. The native library: target/release/libhdds_c.so (default features only)
@@ -60,7 +60,7 @@ Generate the Python type with `hddsgen` 2.0 or later. It is installed from its
 own repository (see [Installing hdds_gen](../tools/hdds-gen/installation.md)):
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen     # installs `hddsgen` into ~/.cargo/bin
 
 hddsgen gen python temperature.idl -o temperature.py

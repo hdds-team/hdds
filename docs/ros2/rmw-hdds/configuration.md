@@ -49,6 +49,9 @@ export HDDS_INITIAL_PEERS=192.168.1.100:7410
 # Turn multicast discovery off (peers only)
 export HDDS_MULTICAST_DISABLE=true
 
+# Turn the shared-memory transport off (unset keeps it on)
+export HDDS_SHM_DISABLE=1
+
 # Transport: udp (default) or intra_process
 export HDDS_TRANSPORT=udp
 ```
@@ -57,7 +60,7 @@ export HDDS_TRANSPORT=udp
 `intra_process`; any other value is refused at startup by name. Other engine
 settings are listed in the [HDDS core environment variables](../../reference/environment-vars.md).
 
-`HDDS_MULTICAST_ADDRESS`, `HDDS_SHM_DISABLE`, `HDDS_DISCOVERY_PORT`,
+`HDDS_MULTICAST_ADDRESS`, `HDDS_DISCOVERY_PORT`,
 `HDDS_CONFIG_FILE` and `HDDS_QOS_PROFILE_PATH` are parsed by the adapter but
 not applied in this release: setting them changes nothing.
 

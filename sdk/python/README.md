@@ -30,6 +30,9 @@ Licence: Apache-2.0 OR MIT (same as the workspace).
    SDK gate runs end to end, and the only one the classifiers claim. The
    wheel build needs `setuptools >= 77` available to it
    (`python3 -m pip install setuptools`, or the distribution package).
+   Some distributions ship `python3` without pip or setuptools (Debian and
+   Ubuntu: `sudo apt install python3-pip python3-setuptools`); alternatively
+   use a virtual environment (`python3 -m venv .venv`).
 
 ## Install
 

@@ -132,6 +132,9 @@ unsafe fn teardown(
 /// window ends. The adapter is non-consuming: the sample stays takeable.
 #[test]
 fn a_payload_listener_on_a_time_based_filter_reader_gets_the_accepted_samples() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-tbf-payload");
         let writer = writer(participant, "notify-tbf-payload-topic", QoS::reliable());
@@ -159,7 +162,7 @@ fn a_payload_listener_on_a_time_based_filter_reader_gets_the_accepted_samples() 
         assert_eq!(seen.payloads.lock().unwrap()[0].0, first);
 
         // The adapter does not consume: the sample is still in the cache.
-        let rd = &*reader.cast::<DataReader<BytePayload>>();
+        let rd = plain_reader(reader);
         let taken = rd
             .take()
             .expect("take succeeds")
@@ -188,6 +191,9 @@ fn a_payload_listener_on_a_time_based_filter_reader_gets_the_accepted_samples() 
 /// payload callback, in order, once each.
 #[test]
 fn a_payload_listener_on_a_by_source_timestamp_reader_gets_the_accepted_samples() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-bst-payload");
         let writer = writer(
@@ -233,6 +239,9 @@ fn a_payload_listener_on_a_by_source_timestamp_reader_gets_the_accepted_samples(
 /// samples itself, from the notification or later.
 #[test]
 fn a_notify_callback_is_called_and_the_payload_callback_is_not() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-tbf-notify");
         let writer = writer(participant, "notify-tbf-notify-topic", QoS::reliable());
@@ -279,7 +288,7 @@ fn a_notify_callback_is_called_and_the_payload_callback_is_not() {
 
         // The application reads: the first sample is shown when its window ends,
         // the second one when its own window (opened by that read) ends.
-        let rd = &*reader.cast::<DataReader<BytePayload>>();
+        let rd = plain_reader(reader);
         let mut shown = Vec::new();
         let got = wait_for(Duration::from_secs(3), || {
             while let Ok(Some(sample)) = rd.take() {
@@ -323,6 +332,9 @@ impl hdds::dds::listener::DataReaderListener<RustValue> for NotifyCount {
 
 #[test]
 fn a_plain_write_reaches_a_by_source_reader_in_process() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let participant = hdds::Participant::builder("rust-bst-intra")
         .domain_id(210)
         .with_transport(hdds::TransportMode::IntraProcess)
@@ -437,6 +449,9 @@ fn probe_listener(probe: &Probe) -> HddsReaderListener {
 /// sample 1 is still inside its own.
 #[test]
 fn accepted_samples_reach_the_payload_callback_in_read_order_across_threads() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-order-threads");
         let by_source = || QoS::reliable().keep_last(8).destination_order_by_source();
@@ -479,6 +494,9 @@ fn accepted_samples_reach_the_payload_callback_in_read_order_across_threads() {
 /// write that started the delivery returns.
 #[test]
 fn a_payload_callback_that_writes_gets_its_samples_once_and_in_order() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-order-reentrant");
         let by_source = || QoS::reliable().keep_last(8).destination_order_by_source();
@@ -509,6 +527,9 @@ fn a_payload_callback_that_writes_gets_its_samples_once_and_in_order() {
 /// it.
 #[test]
 fn a_listener_removed_mid_pass_leaves_the_pending_sample_unread() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = intra_participant("notify-remove-mid-pass");
         let by_source = || QoS::reliable().keep_last(8).destination_order_by_source();
@@ -533,7 +554,7 @@ fn a_listener_removed_mid_pass_leaves_the_pending_sample_unread() {
             "no callback after removal"
         );
 
-        let rd = reader_arc_from_handle(reader);
+        let rd = plain_reader_arc(reader);
         let condition = rd
             .create_readcondition(
                 hdds::dds::SampleStateMask::NOT_READ,
@@ -558,6 +579,9 @@ fn a_listener_removed_mid_pass_leaves_the_pending_sample_unread() {
 /// logged on the first), and nothing panics.
 #[test]
 fn a_group_scope_subscriber_reader_refuses_the_adapter_without_a_panic() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let participant = hdds::Participant::builder("notify-group-scope")
             .domain_id(210)

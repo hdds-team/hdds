@@ -100,6 +100,9 @@ struct RejectedSet {
     /// The instance its reports name: that of the last sample decoded
     /// when it was rejected (a member landing since is not decoded).
     instance: Option<InstanceHandle>,
+    /// Rejected because one of its members was refused for good (not for
+    /// storage): every later member is then reported lost, once.
+    refused: bool,
 }
 
 /// The coherent sets of a reader rejected for their storage, each a
@@ -132,26 +135,52 @@ impl RejectedSets {
         }
     }
 
-    /// `set` recorded as rejected (kept if it was already); whether it is
-    /// new.
-    fn insert(&mut self, set: StagedSet) -> bool {
+    /// Whether `set` was rejected because a member was refused for good.
+    fn is_refused(&self, set: &StagedSet) -> bool {
+        match set {
+            StagedSet::Writer(writer, start) => self
+                .writers
+                .get(writer)
+                .and_then(|sets| sets.get(start))
+                .is_some_and(|record| record.refused),
+            StagedSet::Group(key) => self.groups.get(key).is_some_and(|record| record.refused),
+        }
+    }
+
+    /// `set` recorded as rejected (kept if it was already, marked refused if
+    /// `refused`); whether it is new.
+    fn insert(&mut self, set: StagedSet, refused: bool) -> bool {
         match set {
             StagedSet::Writer(writer, start) => {
                 let sets = self.writers.entry(writer).or_default();
-                if sets.contains_key(&start) {
+                if let Some(record) = sets.get_mut(&start) {
+                    record.refused |= refused;
                     return false;
                 }
-                sets.insert(start, RejectedSet::default());
+                sets.insert(
+                    start,
+                    RejectedSet {
+                        refused,
+                        ..RejectedSet::default()
+                    },
+                );
                 while sets.len() > MAX_DISCARDED_SETS {
                     sets.pop_first();
                 }
                 true
             }
             StagedSet::Group(key) => {
-                if self.groups.contains_key(&key) {
+                if let Some(record) = self.groups.get_mut(&key) {
+                    record.refused |= refused;
                     return false;
                 }
-                self.groups.insert(key, RejectedSet::default());
+                self.groups.insert(
+                    key,
+                    RejectedSet {
+                        refused,
+                        ..RejectedSet::default()
+                    },
+                );
                 self.group_order.push_back(key);
                 while self.group_order.len() > MAX_DISCARDED_GROUP_SETS {
                     if let Some(oldest) = self.group_order.pop_front() {
@@ -2252,6 +2281,9 @@ impl LostReported {
 /// writer.
 const MAX_DISCARDED_SETS: usize = 64;
 
+/// The departed writers whose LOST ledger is kept: past this many, the oldest is dropped.
+const MAX_DEPARTED_LEDGERS: usize = 64;
+
 /// The most discarded GROUP sets `ReaderSubscriber::discarded_group_sets`
 /// keeps.
 const MAX_DISCARDED_GROUP_SETS: usize = 256;
@@ -2898,6 +2930,19 @@ impl PartitionVerdicts {
 
 pub(super) struct ReaderSubscriber<T: DDS> {
     pub(super) topic: String,
+    /// Whether this reader is a ROS 2 service endpoint (`service_endpoint`):
+    /// the router delivers it service frames, and no plain body.
+    pub(super) service_reader: bool,
+    /// the key of a keyed sample that carries no PID_KEY_HASH, from
+    /// its body. `None` for every reader without a key description: the nil
+    /// instance, as before.
+    pub(super) key_extractor: Option<super::builder::KeyExtractor>,
+    /// the instance of a key-only payload (dispose or unregister
+    /// without PID_KEY_HASH). `None`: the change names no instance, as before.
+    pub(super) key_only_extractor: Option<super::builder::KeyOnlyExtractor>,
+    /// Keyed samples refused because no key could be extracted from them, and
+    /// key-only changes refused for the same reason.
+    pub(super) key_rejections: std::sync::atomic::AtomicU64,
     /// The join-clock tick of this reader's creation
     /// (`crate::engine::subscriber::join_clock_tick`): a DATA the router
     /// dropped after it was created only is owed nothing here
@@ -2940,6 +2985,8 @@ pub(super) struct ReaderSubscriber<T: DDS> {
     /// sequence numbers are scoped per DataWriter (RTPS v2.5 sec. 8.3.5.4) so
     /// the dedup window must be keyed by the writer's 16-byte GUID.
     seen_seqs_by_writer: Mutex<std::collections::HashMap<[u8; 16], SeenSeqs>>,
+    /// The departed writers whose LOST ledger is kept, oldest first.
+    departed_ledgers: Mutex<std::collections::VecDeque<[u8; 16]>>,
     /// Shared with the local pump: one TIME_BASED_FILTER history per reader.
     pub(super) time_filter_checkers:
         Arc<Mutex<HashMap<InstanceHandle, crate::qos::time_based_filter::TimeBasedFilterChecker>>>,
@@ -3463,6 +3510,10 @@ impl<T: DDS> ReaderSubscriber<T> {
         let departed_lifespans = Arc::new(DepartedLifespans::new());
         Self {
             topic,
+            service_reader: false,
+            key_extractor: None,
+            key_only_extractor: None,
+            key_rejections: std::sync::atomic::AtomicU64::new(0),
             created_at: crate::engine::subscriber::join_clock_tick(),
             ring,
             status_condition,
@@ -3478,6 +3529,7 @@ impl<T: DDS> ReaderSubscriber<T> {
             seq_window: Mutex::new(SeqWindow::new()),
             seen_seqs: Mutex::new(SeenSeqs::default()),
             seen_seqs_by_writer: Mutex::new(std::collections::HashMap::new()),
+            departed_ledgers: Mutex::new(std::collections::VecDeque::new()),
             content_filter,
             time_filter_checkers: Arc::new(Mutex::new(HashMap::new())),
             time_based_filter: crate::qos::time_based_filter::TimeBasedFilter::default(),
@@ -9092,6 +9144,76 @@ impl<T: DDS> ReaderSubscriber<T> {
         }
     }
 
+    /// The verdict of the match and the receipt of `seq`, in one call under the registry
+    /// entry. A reader without ACK credit (no proxy registry: a best-effort reader, or a
+    /// fixture) has no record to make: the receipt counts as recorded (`Some(true)`).
+    /// `Some(false)`: the proxy dropped it at its out-of-order bound, or the sequence is
+    /// out of the wire range. `None`: the pair has no proxy now, so no credit and no step.
+    fn receipt_recorded(&self, writer_guid: [u8; 16], seq: u64) -> Option<bool> {
+        match self.ack_credit.as_ref() {
+            None => Some(true),
+            Some(credit) => match i64::try_from(seq) {
+                Ok(seq) => credit.on_data_matched(writer_guid, seq),
+                Err(_) => Some(false),
+            },
+        }
+    }
+
+    /// The coherent set a change of `writer` names by its tags, when this reader
+    /// can key it: a GROUP set needs its publisher, a TOPIC set its set start.
+    /// `None` for a change that belongs to no set.
+    fn named_set(
+        &self,
+        writer: [u8; 16],
+        coherent_sn: Option<u64>,
+        group_sn: Option<u64>,
+        publisher: Option<[u8; 4]>,
+    ) -> Option<StagedSet> {
+        match group_sn.filter(|_| self.coherent_cfg.is_group_scope) {
+            Some(gsn) => publisher.map(|publisher| {
+                let prefix: [u8; 12] = writer[..12].try_into().unwrap_or([0; 12]);
+                StagedSet::Group((prefix, publisher, gsn))
+            }),
+            None => coherent_sn.map(|start| StagedSet::Writer(writer, start)),
+        }
+    }
+
+    /// The refusal step of a change refused for good: credit the
+    /// receipt, then step the gate over it. The gate moves only when the credit was
+    /// recorded: a gate that passed a sequence the writer is not told of would let
+    /// its resend arrive behind the gate.
+    fn credit_and_step(&self, writer_guid: [u8; 16], seq: u64, staged: bool, epoch: u64) {
+        // A departure or a rematch between the reception and this credit makes
+        // the receipt stale: it is not credited (the writer sends it again).
+        if self.departures.load(std::sync::atomic::Ordering::Acquire) != epoch
+            || self.has_left(&writer_guid)
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::test_support::credit_refusals_for_tests::bump();
+            return;
+        }
+        // The verdict of the match and the receipt are one call under the registry entry.
+        // No positive verdict for the pair means no credit (the receipt would land in the
+        // unmatched registry), and no gate step. The writer sends it again once matched.
+        if self.receipt_recorded(writer_guid, seq) != Some(true) {
+            return;
+        }
+        // Test switch: an armed pair is detached right after its receipt.
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_support::verdict_window_for_tests::take(writer_guid) {
+            if let Some(credit) = self.ack_credit.as_ref() {
+                let _ = credit.detach_for_tests(&writer_guid);
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::test_support::refusal_steps_for_tests::bump(writer_guid, seq);
+        if staged {
+            self.step_gate_over_staged(writer_guid, seq);
+        } else {
+            self.step_gate_over(writer_guid, seq);
+        }
+    }
+
     /// Classify an authenticated control before admitting its metadata.
     /// Its WriterSN cannot become a lost application sample, even if the
     /// control still needs repair. This does not grant receipt credit.
@@ -9412,11 +9534,39 @@ impl<T: DDS> ReaderSubscriber<T> {
                 .store(departed.len(), std::sync::atomic::Ordering::Release);
         }
         drop(departed);
+        // A new writer under the GUID (the old one deleted, or not the same one)
+        // starts with no LOST ledger: one kept for the departed writer would take
+        // the new writer's losses for reported already.
+        if removed
+            .as_ref()
+            .is_some_and(|old| !continuing || old.deleted)
+        {
+            self.drop_departed_ledger(writer_guid);
+        }
         if let Some(old) = removed
             .filter(|old| continuing && !old.deleted)
             .and_then(|old| old.losses)
         {
             self.restore_wire_loss_epoch(*writer_guid, &old);
+        }
+    }
+
+    /// Drops the LOST ledger kept for `writer` after it left
+    /// (`keep_departed_ledger`), if one is kept. The locks are taken in the order
+    /// `report_lost_once` takes them: the ledgers, then the departed order.
+    fn drop_departed_ledger(&self, writer: &[u8; 16]) {
+        let mut seen = self
+            .seen_seqs_by_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut order = self
+            .departed_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = order.len();
+        order.retain(|kept| kept != writer);
+        if order.len() != before {
+            seen.remove(writer);
         }
     }
 
@@ -9761,7 +9911,20 @@ impl<T: DDS> ReaderSubscriber<T> {
     /// Ordered GROUP reliable staging keeps bytes already acknowledged.
     /// Other profiles retain their existing resource-limit reclamation.
     fn reject_staged_set(&self, set: StagedSet) {
-        if self.ack_credit.is_some() && self.wire_bindings.is_some() {
+        self.reject_set(set, false);
+    }
+
+    /// `reject_staged_set` for a set one of whose members was refused for good
+    /// A coherent set is delivered whole or not at all, so
+    /// the set can never commit. On the wire reliable path the staged members
+    /// are the ones `reject_staged_set` keeps (acknowledged bytes), which here
+    /// would hold the set for good: they are discarded and reported lost.
+    fn reject_refused_set(&self, set: StagedSet) {
+        self.reject_set(set, true);
+    }
+
+    fn reject_set(&self, set: StagedSet, refused: bool) {
+        if !refused && self.ack_credit.is_some() && self.wire_bindings.is_some() {
             return;
         }
         // Its listeners are told once its delivery locks are released.
@@ -9788,7 +9951,7 @@ impl<T: DDS> ReaderSubscriber<T> {
                 self.rejected_sets
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(set);
+                    .insert(set, refused);
                 (removed, false)
             }
             StagedSet::Group(key) => {
@@ -9800,7 +9963,7 @@ impl<T: DDS> ReaderSubscriber<T> {
                 self.rejected_sets
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(set);
+                    .insert(set, refused);
                 drop(buf);
                 let spec = staged.as_ref().is_some_and(|s| s.writer_set.is_some());
                 let removed = staged
@@ -9840,7 +10003,20 @@ impl<T: DDS> ReaderSubscriber<T> {
         let mut instances: Vec<Option<InstanceHandle>> = Vec::new();
         let mut lost = 0u64;
         for (writer, member) in removed {
-            if self.wire_bindings.is_some() {
+            if refused {
+                // A set rejected for a refused member: each discarded sample is
+                // reported lost, once, whatever its storage state. A lifecycle change
+                // is no sample and is not counted. The ledger counts it: its loss
+                // ticket is settled here, uncounted, so that dropping the token
+                // gives the group-loss authority nothing to count again.
+                if let Some(token) = &member.order_token {
+                    token.mark_lost();
+                    let _ = token.loss_count(member.remote_seq);
+                }
+                if member.lifecycle.is_none() {
+                    self.report_lost_once(writer, member.remote_seq);
+                }
+            } else if self.wire_bindings.is_some() {
                 lost = lost.saturating_add(self.received_staged_lost(writer, &member));
             }
             seqs.push((writer, member.remote_seq));
@@ -9853,6 +10029,14 @@ impl<T: DDS> ReaderSubscriber<T> {
         let held = stripped.len();
         for payload in stripped {
             match set {
+                StagedSet::Writer(writer, _) if refused => {
+                    // Counted by the ledger; its loss ticket settled, uncounted.
+                    if let Some(token) = &payload.order_token {
+                        token.mark_lost();
+                        let _ = token.loss_count(payload.remote_seq);
+                    }
+                    self.report_lost_once(writer, payload.remote_seq);
+                }
                 StagedSet::Writer(writer, _) if self.wire_bindings.is_some() => {
                     lost = lost.saturating_add(self.received_payload_lost(writer, &payload));
                 }
@@ -9896,8 +10080,12 @@ impl<T: DDS> ReaderSubscriber<T> {
         for (writer, seq) in seqs {
             self.step_gate_over_rejected(writer, seq);
         }
-        for instance in instances {
-            self.report_refusal(Refusal::Storage, instance);
+        // A set rejected for a refused member reports its discarded members lost
+        // (above, once each); only a set rejected for its storage reports them rejected.
+        if !refused {
+            for instance in instances {
+                self.report_refusal(Refusal::Storage, instance);
+            }
         }
         self.report_sample_lost(lost);
         if let StagedSet::Group(key) = set {
@@ -9929,19 +10117,30 @@ impl<T: DDS> ReaderSubscriber<T> {
     fn take_rejected_member(&self, writer: [u8; 16], seq: u64, set: StagedSet, sample: bool) {
         // Its listeners are told once its delivery locks are released.
         let _delivering = super::notices::Delivering::enter();
-        let instance = {
+        let (instance, refused) = {
             let mut rejected = self.rejected_sets.lock().unwrap_or_else(|e| e.into_inner());
-            rejected.get_mut(&set).and_then(|record| {
-                record.members = record.members.saturating_add(1);
-                if sample {
-                    record.samples = record.samples.saturating_add(1);
+            match rejected.get_mut(&set) {
+                Some(record) => {
+                    record.members = record.members.saturating_add(1);
+                    if sample {
+                        record.samples = record.samples.saturating_add(1);
+                    }
+                    (record.instance, record.refused)
                 }
-                record.instance
-            })
+                None => (None, false),
+            }
         };
         self.step_gate_over_rejected(writer, seq);
         if sample {
-            self.report_refusal(Refusal::Storage, instance);
+            if refused {
+                // The set can never be delivered whole: every member of it is
+                // reported lost, once (one status per member).
+                self.report_lost_once(writer, seq);
+            } else {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::test_support::member_status_for_tests::record(writer, seq, "REJECTED");
+                self.report_refusal(Refusal::Storage, instance);
+            }
         }
         self.retry_group_sets_awaiting_gates();
     }
@@ -12065,21 +12264,54 @@ impl<T: DDS> ReaderSubscriber<T> {
             }
             gate.on_staged(writer_guid, seq, PendingPayload::nothing(seq))
         });
+        self.report_lost_once(writer_guid, seq);
+    }
+
+    /// `seq` of `writer` is reported LOST once: the ledger of reported sequences
+    /// makes a second report of the same member count nothing.
+    fn report_lost_once(&self, writer: [u8; 16], seq: u64) {
         let lost = {
-            let mut map = self
+            let mut seen = self
                 .seen_seqs_by_writer
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let record = if self.has_left(&writer_guid) {
-                map.get_mut(&writer_guid)
-            } else {
-                Some(map.entry(writer_guid).or_default())
-            };
-            record.map_or(1, |record| {
-                record.reported.report(seq, seq.saturating_add(1))
-            })
+            let fresh = !seen.contains_key(&writer);
+            let lost = seen
+                .entry(writer)
+                .or_default()
+                .reported
+                .report(seq, seq.saturating_add(1));
+            if fresh && self.has_left(&writer) {
+                self.keep_departed_ledger(&mut seen, writer);
+            }
+            lost
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if lost > 0 {
+            crate::test_support::member_status_for_tests::record(writer, seq, "LOST");
+        }
         self.report_sample_lost(lost);
+    }
+
+    /// Keeps the LOST ledger of `writer`, which has just left, in a bounded set: past
+    /// `MAX_DEPARTED_LEDGERS`, the oldest departed writer's ledger is dropped, and a
+    /// repeat for that writer may then count again.
+    fn keep_departed_ledger(
+        &self,
+        seen: &mut std::collections::HashMap<[u8; 16], SeenSeqs>,
+        writer: [u8; 16],
+    ) {
+        let mut order = self
+            .departed_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        order.push_back(writer);
+        while order.len() > MAX_DEPARTED_LEDGERS {
+            let Some(old) = order.pop_front() else { break };
+            if self.has_left(&old) {
+                seen.remove(&old);
+            }
+        }
     }
 
     /// `seqs` of `writer_guid`, staged members of a set discarded and
@@ -12247,13 +12479,25 @@ impl<T: DDS> ReaderSubscriber<T> {
     #[allow(clippy::too_many_arguments)]
     fn receive_writer(
         &self,
-        _topic: &str,
+        topic: &str,
         writer_guid: [u8; 16],
         remote_seq: u64,
         data: &[u8],
         version: crate::dds::CdrVersion,
+        encapsulation: Option<u16>,
         key_hash: Option<[u8; 16]>,
     ) {
+        // The departure epoch at reception: a rematch before the credit makes the
+        // receipt stale.
+        let reception_epoch = self.departures.load(std::sync::atomic::Ordering::Acquire);
+        // Only the test switches below read the topic.
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = topic;
+        // Test switch: a lost arrival is never seen by the reader.
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_support::inbound_loss_for_tests::take(topic, remote_seq) {
+            return;
+        }
         #[cfg(test)]
         let _arrival = self.group_arrival_scope(writer_guid, Some(remote_seq));
         if self.wire_context_pending(writer_guid, remote_seq, None) {
@@ -12387,8 +12631,83 @@ impl<T: DDS> ReaderSubscriber<T> {
                 version,
                 self.accepted_data_repr
             );
+            // Received, then refused for good: credited to the proxy and stepped
+            // over in the gate, so the ACKNACK base can move past it.
+            #[cfg(any(test, feature = "test-support"))]
+            if crate::test_support::rematch_for_tests::take(topic, remote_seq) {
+                self.departures
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let detached_pair =
+                if crate::test_support::detach_pair_for_tests::take(topic, remote_seq) {
+                    self.ack_credit
+                        .as_ref()
+                        .and_then(|credit| credit.detach_for_tests(&writer_guid))
+                } else {
+                    None
+                };
+            #[cfg(any(test, feature = "test-support"))]
+            let unmatched_before = self
+                .ack_credit
+                .as_ref()
+                .map_or(0, |credit| credit.unmatched_count_for_tests());
+            #[cfg(any(test, feature = "test-support"))]
+            let steps_before = crate::test_support::refusal_steps_for_tests::count();
+            self.credit_and_step(writer_guid, remote_seq, false, reception_epoch);
+            self.report_lost_once(writer_guid, remote_seq);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(proxy) = detached_pair {
+                let unmatched_added = self
+                    .ack_credit
+                    .as_ref()
+                    .map_or(0, |credit| credit.unmatched_count_for_tests())
+                    .saturating_sub(unmatched_before);
+                let stepped = crate::test_support::refusal_steps_for_tests::count() > steps_before;
+                crate::test_support::detached_refusal_for_tests::record(unmatched_added, stepped);
+                if let Some(credit) = self.ack_credit.as_ref() {
+                    credit.reattach_for_tests(&writer_guid, proxy);
+                }
+            }
             return;
         }
+        // a keyed sample without PID_KEY_HASH takes its key from its
+        // body through the reader's key extractor (only when the type is keyed:
+        // a compile-time gate). A failed extraction is an acknowledged rejection:
+        // the sequence number is credited as received with nothing delivered
+        // (ReorderGate::on_non_data, reorder.rs), so the writer is not asked to
+        // resend a sample that can never be keyed. Never filed under the nil
+        // instance. No extractor, or a PID present: the path is unchanged.
+        let key_hash = match (key_hash, self.key_extractor.as_ref()) {
+            (Some(hash), _) => Some(hash),
+            (None, Some(extract)) if T::key_header_len() > 0 => {
+                match (**extract)(encapsulation, version, data) {
+                    Ok(hash) => Some(hash),
+                    Err(reason) => {
+                        self.key_rejections
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        log::warn!(
+                            "[READER-SUB] topic='{}' writer={:02x?} seq={}: sample rejected, no key: {}",
+                            self.topic,
+                            &writer_guid[..4],
+                            remote_seq,
+                            reason
+                        );
+                        // Credited as received, delivers nothing, and releases what
+                        // the gate held behind it (the end-of-set marker path).
+                        // Received, then refused: credited to the ACKNACK proxy as an
+                        // accepted sample is (the door credits before delivery), and
+                        // the gate keeps the ordering (step_gate_over).
+                        self.credit_and_step(writer_guid, remote_seq, false, reception_epoch);
+                        // Never delivered: reported lost once, as a representation
+                        // refusal is (a resend of the same sequence is not counted again).
+                        self.report_lost_once(writer_guid, remote_seq);
+                        return;
+                    }
+                }
+            }
+            (None, _) => None,
+        };
         let captured = T::capture_wire_data(data, key_hash);
         let data = captured.as_ref();
 
@@ -12502,6 +12821,7 @@ impl<T: DDS> ReaderSubscriber<T> {
         seq: u64,
         data: &[u8],
         version: crate::dds::CdrVersion,
+        encapsulation: Option<u16>,
         tags: (Option<u64>, Option<u64>, Option<[u8; 4]>),
         lifecycle: Option<([u8; 16], DisposeKind)>,
         key_hash: Option<[u8; 16]>,
@@ -12509,6 +12829,14 @@ impl<T: DDS> ReaderSubscriber<T> {
         #[cfg(test)]
         let _arrival = self.group_arrival_scope(writer_guid, Some(seq));
         let _delivering = super::notices::Delivering::enter();
+        // The departure epoch at reception: a rematch before the credit makes the
+        // receipt stale.
+        let reception_epoch = self.departures.load(std::sync::atomic::Ordering::Acquire);
+        // Test switch: a lost arrival of a coherent member is never seen by the reader.
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_support::inbound_loss_for_tests::take(topic, seq) {
+            return;
+        }
         if self.wire_context_pending(writer_guid, seq, tags.0) {
             return;
         }
@@ -12523,7 +12851,15 @@ impl<T: DDS> ReaderSubscriber<T> {
         if lifecycle.is_none()
             && (!self.coherent_cfg.coherent_access || (coherent_sn.is_none() && group_sn.is_none()))
         {
-            self.receive_writer(topic, writer_guid, seq, data, version, key_hash);
+            self.receive_writer(
+                topic,
+                writer_guid,
+                seq,
+                data,
+                version,
+                encapsulation,
+                key_hash,
+            );
             return;
         }
 
@@ -12644,6 +12980,25 @@ impl<T: DDS> ReaderSubscriber<T> {
                 seq,
                 version
             );
+            // Received, refused for good: the set this member belongs to can never
+            // be delivered whole (a coherent set is delivered whole or not at all),
+            // so the set is rejected: its staged members are discarded and reported
+            // lost (each was credited at its own arrival, so none is resent), and
+            // the gate steps over this one. The set record also refuses its later
+            // members.
+            // A change that names no set (no coherent set number, no group set
+            // number) is refused without a set rejection. A group set whose
+            // publisher is not named is not rejected here either: this member is
+            // credited and stepped over, and the set it belongs to is discarded
+            // later, when its flush finds the gate past a member it does not hold.
+            let named_set = self.named_set(writer_guid, coherent_sn, group_sn, publisher_entity_id);
+            if let Some(refused_set) = named_set {
+                // A later refused member of a set already rejected changes nothing.
+                if !self.set_rejected(refused_set) {
+                    self.reject_refused_set(refused_set);
+                }
+            }
+            self.credit_and_step(writer_guid, seq, true, reception_epoch);
             return;
         }
         let lifecycle_receipt = if lifecycle.is_some() {
@@ -12898,6 +13253,20 @@ impl<T: DDS> ReaderSubscriber<T> {
                     &writer_guid[..4],
                     seq
                 );
+                // A late member of a set rejected for a refused member is
+                // reported lost, once: the application counts the whole set.
+                if let Some(set) =
+                    self.named_set(writer_guid, coherent_sn, group_sn, publisher_entity_id)
+                {
+                    let refused = self
+                        .rejected_sets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_refused(&set);
+                    if refused {
+                        self.report_lost_once(writer_guid, seq);
+                    }
+                }
                 self.credit_receipt(writer_guid, seq);
                 return;
             }
@@ -13266,6 +13635,8 @@ impl<T: DDS> ReaderSubscriber<T> {
         // set reached the application in part.
         if let Some(start) = coherent_sn {
             if !passed_through && self.discarded_member(&writer_guid, start, seq) {
+                // A set member discarded for storage: credited on arrival above, so the
+                // gate steps over it whether or not its pair is still matched.
                 self.step_gate_over_staged(writer_guid, seq);
                 return;
             }
@@ -13423,6 +13794,10 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
         self.wire_bindings.is_some()
     }
 
+    fn service_endpoint(&self) -> bool {
+        self.service_reader
+    }
+
     fn on_group_writer_departure(&self, writer: [u8; 16], publisher: [u8; 4]) {
         if self.wire_bindings.is_none() {
             return;
@@ -13509,6 +13884,16 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
             );
             return;
         }
+        // a key-only change that names no instance (its key is not
+        // readable, and no PID_KEY_HASH names it) is refused by a keyed reader
+        // with a description: counted, and never filed under the nil instance.
+        // Its acknowledgement is the gate's: a change without a sample passes
+        // through `on_writer_non_data`, which moves the proxy (measured: the
+        // the case (4) stays green without an explicit credit here).
+        if self.key_only_extractor.is_some() {
+            self.key_rejections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.on_writer_non_data(writer, seq);
     }
 
@@ -13559,7 +13944,12 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
             return None;
         }
         let _ = (writer, seq);
-        payload.and_then(T::key_hash_of_key_payload).or(fallback)
+        match &self.key_only_extractor {
+            // a keyed reader with a description reads the key from
+            // the serialized key (the description's KeyHolder, `key_plan`).
+            Some(extract) => payload.and_then(|p| (**extract)(p).ok()).or(fallback),
+            None => payload.and_then(T::key_hash_of_key_payload).or(fallback),
+        }
     }
 
     /// The instance the serialized key names, by the type's own reading of
@@ -13567,6 +13957,9 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
     /// reaches the instance its samples reach whatever PID_KEY_HASH the
     /// writer computed.
     fn instance_of_key_payload(&self, payload: &[u8]) -> Option<[u8; 16]> {
+        if let Some(extract) = &self.key_only_extractor {
+            return (**extract)(payload).ok();
+        }
         if !T::has_key() {
             return None;
         }
@@ -13652,7 +14045,7 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
         data: &[u8],
         version: crate::dds::CdrVersion,
     ) {
-        self.receive_writer(topic, writer_guid, seq, data, version, None);
+        self.receive_writer(topic, writer_guid, seq, data, version, None, None);
     }
 
     fn on_data_keyed(
@@ -13662,6 +14055,7 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
         seq: u64,
         data: &[u8],
         version: crate::dds::CdrVersion,
+        encapsulation: Option<u16>,
         key_hash: Option<[u8; 16]>,
         coherent_sn: Option<u64>,
         group_sn: Option<u64>,
@@ -13674,12 +14068,21 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
                 seq,
                 data,
                 version,
+                encapsulation,
                 (coherent_sn, group_sn, publisher_entity_id),
                 None,
                 key_hash,
             );
         } else {
-            self.receive_writer(topic, writer_guid, seq, data, version, key_hash);
+            self.receive_writer(
+                topic,
+                writer_guid,
+                seq,
+                data,
+                version,
+                encapsulation,
+                key_hash,
+            );
         }
     }
 
@@ -14354,6 +14757,7 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
             seq,
             data,
             version,
+            None,
             (coherent_sn, group_sn, publisher_entity_id),
             None,
             None,
@@ -14409,6 +14813,7 @@ impl<T: DDS> crate::engine::Subscriber for ReaderSubscriber<T> {
             seq,
             &[],
             crate::dds::CdrVersion::Xcdr2,
+            None,
             (coherent_sn, group_sn, publisher_entity_id),
             Some((key_hash, kind)),
             None,
@@ -15719,6 +16124,859 @@ mod tests {
             net.lost(),
             1,
             "the admitted member is reported through normal discard"
+        );
+    }
+
+    /// A member of a discarded set that arrives while its pair is detached is still
+    /// stepped over: its receipt was credited on arrival, so the gate must not wait
+    /// for a member it will never be sent again.
+    #[test]
+    fn a_discarded_member_whose_pair_is_detached_is_still_stepped_over() {
+        use crate::dds::reader::tests_history_limits::{encoded, Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "discarded-member-detached-pair";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: true,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x62; 16];
+        net.credit.match_writer(writer);
+        let data = encoded(&Keyed { id: 1, value: 1 });
+        let version = crate::dds::CdrVersion::Xcdr2;
+        net.subscriber.on_writer_heartbeat(writer, 1);
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            1,
+            &data,
+            version,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        net.subscriber.on_writer_gap(writer, 2, 3, Vec::new());
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            4,
+            &data,
+            version,
+            None,
+            None,
+            Some(4),
+            None,
+            None,
+        );
+        assert_eq!(net.lost(), 3, "the discard counts the set");
+        // The pair is detached while the late member of the discarded set arrives.
+        let held = net.credit.detach_for_tests(&writer);
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            3,
+            &data,
+            version,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        if let Some(proxy) = held {
+            net.credit.reattach_for_tests(&writer, proxy);
+        }
+        let next = net
+            .subscriber
+            .reorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq(&writer);
+        assert_eq!(
+            next,
+            Some(4),
+            "the late member is stepped over although its pair was detached"
+        );
+        assert_eq!(net.lost(), 3, "the late member is counted once, not again");
+        assert!(
+            net.take_all().is_empty(),
+            "a discarded set delivers nothing"
+        );
+    }
+
+    /// A LOST report for a writer that has left is counted once: the ledger keeps what
+    /// it reported, so a second report of the same sequence counts nothing.
+    #[test]
+    fn a_lost_report_after_the_writer_left_is_counted_once() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "lost-report-after-departure";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x64; 16];
+        net.subscriber.on_writer_departure(
+            topic,
+            writer,
+            crate::engine::subscriber::DisposeKind::Unregistered,
+            crate::engine::WriterDeparture::Deleted,
+        );
+        net.subscriber.report_lost_once(writer, 5);
+        net.subscriber.report_lost_once(writer, 5);
+        assert_eq!(
+            net.lost(),
+            1,
+            "the second report of sequence 5 counts nothing"
+        );
+    }
+
+    /// The same writer back after a departure (not deleted) keeps its LOST ledger:
+    /// a sequence reported while it was away is not counted again once it is back.
+    #[test]
+    fn a_continuing_writer_keeps_its_lost_ledger_across_its_return() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "lost-ledger-continuing-writer";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x6e; 16];
+        net.subscriber.on_writer_departure(
+            topic,
+            writer,
+            crate::engine::subscriber::DisposeKind::Unregistered,
+            crate::engine::WriterDeparture::Unheard,
+        );
+        net.subscriber.report_lost_once(writer, 5);
+        assert_eq!(
+            net.lost(),
+            1,
+            "fixture: sequence 5 reported once while away"
+        );
+        // The same writer is back (its sequence numbers go on).
+        net.subscriber.forget_departure(&writer, true);
+        net.subscriber.report_lost_once(writer, 5);
+        assert_eq!(
+            net.lost(),
+            1,
+            "the same writer back keeps its ledger: sequence 5 is not counted again"
+        );
+    }
+
+    /// A new writer under the GUID of a deleted one starts with no LOST ledger: a
+    /// sequence the old writer had reported is counted for the new one.
+    #[test]
+    fn a_new_writer_under_a_deleted_guid_starts_with_no_lost_ledger() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "lost-ledger-new-writer";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x6f; 16];
+        net.subscriber.on_writer_departure(
+            topic,
+            writer,
+            crate::engine::subscriber::DisposeKind::Unregistered,
+            crate::engine::WriterDeparture::Deleted,
+        );
+        net.subscriber.report_lost_once(writer, 5);
+        assert_eq!(
+            net.lost(),
+            1,
+            "fixture: sequence 5 of the deleted writer reported"
+        );
+        // A writer is seen again under the GUID: the old one said it was deleted.
+        net.subscriber.forget_departure(&writer, true);
+        net.subscriber.report_lost_once(writer, 5);
+        assert_eq!(
+            net.lost(),
+            2,
+            "sequence 5 of the new writer is its own loss, counted"
+        );
+    }
+
+    /// A sample refused at the representation gate, outside any set, is reported LOST
+    /// once: it is acknowledged and never sent again.
+    #[test]
+    fn a_representation_refusal_outside_a_set_is_reported_lost_once() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "representation-refusal-lost";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x65; 16];
+        let mut bare = super::ReaderSubscriber::<Keyed>::new(
+            topic.to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(false, false),
+            )),
+        );
+        // A reader accepting XCDR2 only refuses the XCDR1 sample at the gate.
+        bare.accepted_data_repr = vec![2];
+        bare.on_data_with_writer(topic, writer, 1, &[0u8; 16], crate::dds::CdrVersion::Xcdr1);
+        let total = bare
+            .sample_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        assert_eq!(total, 1, "the refused sample is reported lost once");
+    }
+
+    /// Writers that join and leave, each with a LOST report, keep at most
+    /// `MAX_DEPARTED_LEDGERS` ledgers; the newest departed writer still counts its
+    /// repeat once.
+    #[test]
+    fn departed_writers_ledgers_are_bounded() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "departed-ledgers-bounded";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writers = super::MAX_DEPARTED_LEDGERS + 36;
+        let mut last = [0u8; 16];
+        for i in 0..writers {
+            let mut writer = [0u8; 16];
+            writer[..4].copy_from_slice(&((i as u32) + 1).to_be_bytes());
+            net.subscriber.on_writer_departure(
+                topic,
+                writer,
+                crate::engine::subscriber::DisposeKind::Unregistered,
+                crate::engine::WriterDeparture::Deleted,
+            );
+            net.subscriber.report_lost_once(writer, 5);
+            last = writer;
+        }
+        let kept = net
+            .subscriber
+            .seen_seqs_by_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(
+            kept <= super::MAX_DEPARTED_LEDGERS,
+            "departed writers keep {kept} ledgers, the bound is {}",
+            super::MAX_DEPARTED_LEDGERS
+        );
+        let before = net.lost();
+        net.subscriber.report_lost_once(last, 5);
+        assert_eq!(
+            net.lost(),
+            before,
+            "the newest departed writer's repeat counts nothing"
+        );
+    }
+
+    /// A refused set reports LOST only for its samples: a dispose in it is a lifecycle
+    /// change, not a sample, so it is not counted.
+    #[test]
+    fn a_refused_set_reports_lost_only_its_samples() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "refused-set-samples-only";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: true,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x66; 16];
+        let mut bare = super::ReaderSubscriber::<Keyed>::new(
+            topic.to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(false, false),
+            )),
+        );
+        bare.coherent_cfg = super::CoherentConfig {
+            coherent_access: true,
+            is_group_scope: false,
+        };
+        bare.accepted_data_repr = vec![2];
+        // The set [1..=2] of the topic: a dispose staged as its member 1 (coherent set start 1).
+        bare.on_lifecycle_coherent(
+            topic,
+            writer,
+            1,
+            [0x67; 16],
+            crate::engine::subscriber::DisposeKind::Disposed,
+            Some(1),
+            None,
+            None,
+        );
+        // Member 2 is a sample the reader refuses at the representation gate: the set is refused.
+        bare.on_data_keyed(
+            topic,
+            writer,
+            2,
+            &[0u8; 16],
+            crate::dds::CdrVersion::Xcdr1,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let total = bare
+            .sample_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        assert_eq!(
+            total, 1,
+            "the refused set loses its one sample; the dispose is not a sample"
+        );
+    }
+
+    /// A dispose that arrives after its set was refused is not counted LOST: the
+    /// refused sample is the only sample of the set.
+    #[test]
+    fn a_late_dispose_of_a_refused_set_is_not_counted() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "late-dispose-refused-set";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: true,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x68; 16];
+        let mut bare = super::ReaderSubscriber::<Keyed>::new(
+            topic.to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(false, false),
+            )),
+        );
+        bare.coherent_cfg = super::CoherentConfig {
+            coherent_access: true,
+            is_group_scope: false,
+        };
+        bare.accepted_data_repr = vec![2];
+        // Member 1 is refused at the representation gate: its set is refused.
+        bare.on_data_keyed(
+            topic,
+            writer,
+            1,
+            &[0u8; 16],
+            crate::dds::CdrVersion::Xcdr1,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let after_refusal = bare
+            .sample_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        assert_eq!(after_refusal, 1, "the refused sample is reported lost once");
+        // Member 2, a dispose of the same set, arrives after the refusal.
+        bare.on_lifecycle_coherent(
+            topic,
+            writer,
+            2,
+            [0x69; 16],
+            crate::engine::subscriber::DisposeKind::Disposed,
+            Some(1),
+            None,
+            None,
+        );
+        let total = bare
+            .sample_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        assert_eq!(
+            total, 1,
+            "the late dispose is not a sample and is not counted"
+        );
+    }
+
+    /// A refusal whose pair is matched at its verdict lands in the matched proxy, never
+    /// in the unmatched registry, even when the pair is detached right after the verdict.
+    #[test]
+    fn a_verdict_for_a_matched_pair_does_not_land_unmatched() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "verdict-window";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x6a; 16];
+        net.credit.match_writer(writer);
+        assert!(
+            net.credit.is_matched(&writer),
+            "fixture: the pair is matched"
+        );
+        // The same reader, accepting XCDR2 only, so the XCDR1 sample is refused.
+        let sub = super::ReaderSubscriber::<Keyed>::new_with_coherent(
+            topic.to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(true, false),
+            )),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+            None,
+            Some(net.credit.clone()),
+            std::sync::Arc::new(std::sync::Mutex::new(super::SampleRejectedStatus::default())),
+            vec![2u16],
+            crate::qos::partition::Partition::default(),
+            crate::qos::ownership::OwnershipKind::default(),
+            None,
+            None,
+            None,
+            #[cfg(feature = "security")]
+            None,
+        );
+        crate::test_support::verdict_window_for_tests::arm(writer);
+        sub.on_data_with_writer(topic, writer, 1, &[0u8; 16], crate::dds::CdrVersion::Xcdr1);
+        assert_eq!(
+            net.credit.unmatched_count_for_tests(),
+            0,
+            "the receipt of a pair matched at its verdict never lands unmatched"
+        );
+    }
+
+    /// Tests only: a subscriber on the fixture's ring and gate state, sharing its
+    /// acknowledgement credit, that accepts XCDR2 only (so an XCDR1 sample is refused at
+    /// the representation gate). Returns it with its own rejected status.
+    fn xcdr2_only_with_credit(
+        net: &crate::dds::reader::tests_history_limits::NetworkReader<
+            crate::dds::reader::tests_history_limits::Keyed,
+        >,
+        topic: &str,
+        coherent: super::CoherentConfig,
+        seed_on_first_data: bool,
+    ) -> (
+        super::ReaderSubscriber<crate::dds::reader::tests_history_limits::Keyed>,
+        std::sync::Arc<std::sync::Mutex<super::SampleRejectedStatus>>,
+    ) {
+        let rejected =
+            std::sync::Arc::new(std::sync::Mutex::new(super::SampleRejectedStatus::default()));
+        let sub = super::ReaderSubscriber::new_with_coherent(
+            topic.to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(true, seed_on_first_data),
+            )),
+            coherent,
+            None,
+            Some(net.credit.clone()),
+            std::sync::Arc::clone(&rejected),
+            vec![2u16],
+            crate::qos::partition::Partition::default(),
+            crate::qos::ownership::OwnershipKind::default(),
+            None,
+            None,
+            None,
+            #[cfg(feature = "security")]
+            None,
+        );
+        (sub, rejected)
+    }
+
+    /// A refusal that arrives while the pair is unmatched is neither credited nor
+    /// stepped over: the gate keeps waiting for it, no receipt is kept for the pair,
+    /// and once the pair matches again the sequence is still awaited, so the writer
+    /// sends it again. The resent sample is then credited and stepped over. The
+    /// refusal is reported lost at its first arrival (it is refused for good) and the
+    /// resend counts nothing more.
+    #[test]
+    fn a_refusal_while_the_pair_is_unmatched_is_resent_after_the_rematch() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "refusal-unmatched-rematch";
+        let coherent = || super::CoherentConfig {
+            coherent_access: false,
+            is_group_scope: false,
+        };
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            coherent(),
+        );
+        let (sub, _rejected) = xcdr2_only_with_credit(&net, topic, coherent(), false);
+        let writer = [0x6c; 16];
+        let next = |sub: &super::ReaderSubscriber<Keyed>| {
+            sub.reorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next_seq(&writer)
+        };
+        let lost = |sub: &super::ReaderSubscriber<Keyed>| {
+            sub.sample_lost
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .total_count
+        };
+        net.credit.match_writer(writer);
+        sub.on_writer_heartbeat(writer, 1);
+        assert_eq!(next(&sub), Some(1), "fixture: the gate waits for sample 1");
+        // The pair unmatches (matched_writer_remove), then the refused sample arrives.
+        net.credit.unmatch_writer(&writer);
+        sub.on_data_with_writer(topic, writer, 1, &[0u8; 16], crate::dds::CdrVersion::Xcdr1);
+        assert_eq!(
+            next(&sub),
+            Some(1),
+            "a refusal for an unmatched pair does not step the gate"
+        );
+        assert_eq!(
+            net.credit.unmatched_count_for_tests(),
+            0,
+            "a refusal for an unmatched pair keeps no receipt"
+        );
+        assert_eq!(
+            lost(&sub),
+            1,
+            "a refusal is reported lost once, credited or not"
+        );
+        // The pair matches again: the sequence is still awaited, so it is requested again.
+        net.credit.match_writer(writer);
+        assert!(
+            net.credit.awaits(&writer, 1),
+            "after the rematch the refused sequence is still awaited (resent)"
+        );
+        // The resent sample is refused again, now with the pair matched.
+        sub.on_data_with_writer(topic, writer, 1, &[0u8; 16], crate::dds::CdrVersion::Xcdr1);
+        assert_eq!(next(&sub), Some(2), "the resent refusal is stepped over");
+        assert!(
+            !net.credit.awaits(&writer, 1),
+            "the resent refusal is credited"
+        );
+        assert_eq!(
+            lost(&sub),
+            1,
+            "the resend of the refused sample counts nothing more"
+        );
+    }
+
+    /// A member of a refused set that is repaired below the gate is reported lost once.
+    /// The gate seeds on its first DATA, as a volatile reader's does. Sample 2 is
+    /// refused first (XCDR1), which rejects its set and seeds the gate past it; the repair of sample 1, a member of the same set, then lands below the gate
+    /// and is counted by the refused-set branch there; sample 3 lands on the rejected
+    /// set. Three samples, three LOST, no REJECTED, nothing delivered.
+    #[test]
+    fn a_member_of_a_refused_set_repaired_below_the_gate_is_reported_lost() {
+        use crate::dds::reader::tests_history_limits::{encoded, Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "refused-set-below-gate";
+        let coherent = || super::CoherentConfig {
+            coherent_access: true,
+            is_group_scope: false,
+        };
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            coherent(),
+        );
+        let (sub, rejected) = xcdr2_only_with_credit(&net, topic, coherent(), true);
+        let writer = [0x6d; 16];
+        net.credit.match_writer(writer);
+        let data = encoded(&Keyed { id: 1, value: 1 });
+        // Sample 2 first, as XCDR1: refused, its set (starting at 1) rejected.
+        sub.on_data_keyed(
+            topic,
+            writer,
+            2,
+            &data,
+            crate::dds::CdrVersion::Xcdr1,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let next = sub
+            .reorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq(&writer);
+        assert_eq!(
+            next,
+            Some(3),
+            "fixture: the gate stepped past the refused sample 2"
+        );
+        // The repair of sample 1 lands below the gate, in the refused set.
+        sub.on_data_keyed(
+            topic,
+            writer,
+            1,
+            &data,
+            crate::dds::CdrVersion::Xcdr2,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        // Sample 3 lands on the rejected set.
+        sub.on_data_keyed(
+            topic,
+            writer,
+            3,
+            &data,
+            crate::dds::CdrVersion::Xcdr2,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let lost = sub
+            .sample_lost
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        let rejected = rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_count;
+        assert_eq!(
+            lost, 3,
+            "each member of the refused set is reported lost once"
+        );
+        assert_eq!(
+            rejected, 0,
+            "a refused set reports no resource-limit rejection"
+        );
+        assert!(net.take_all().is_empty(), "a refused set delivers nothing");
+    }
+
+    /// A reader without acknowledgement state records every receipt as recorded:
+    /// there is no record to make, so nothing holds the credit back.
+    #[test]
+    fn a_reader_without_acknowledgement_state_records_every_receipt() {
+        use crate::dds::reader::tests_history_limits::{Keyed, NetworkReader};
+        let net = NetworkReader::<Keyed>::with_parts(
+            "credit-without-acknowledgement-state",
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: false,
+                is_group_scope: false,
+            },
+        );
+        // The fixture's subscriber carries an ACK credit; a bare subscriber on the same
+        // reader, built as `new` builds it, carries none.
+        let bare = super::ReaderSubscriber::<Keyed>::new(
+            "credit-without-acknowledgement-state".to_string(),
+            std::sync::Arc::clone(
+                net.reader
+                    .network_ring_for_test()
+                    .expect("the fixture reader has a network ring"),
+            ),
+            net.reader.get_status_condition(),
+            None,
+            None,
+            None,
+            std::sync::Arc::clone(net.reader.dispose_queue_for_test()),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::super::reorder::ReorderGate::new(false, false),
+            )),
+        );
+        let writer = [0x41; 16];
+        assert!(bare.ack_credit.is_none());
+        assert_eq!(bare.receipt_recorded(writer, 1), Some(true));
+        assert_eq!(bare.receipt_recorded(writer, u64::MAX), Some(true));
+    }
+
+    /// A member of a set already discarded that arrives after the discard is stepped
+    /// over, not reported again: the discard counted the whole set (its staged member,
+    /// and the two members it never received), so the set is lost exactly once.
+    #[test]
+    fn a_late_member_of_a_discarded_set_is_counted_once() {
+        use crate::dds::reader::tests_history_limits::{encoded, Keyed, NetworkReader};
+        use crate::engine::Subscriber as _;
+        let topic = "late-member-of-a-discarded-set";
+        let net = NetworkReader::<Keyed>::with_parts(
+            topic,
+            crate::dds::QoS::reliable().keep_all(),
+            super::super::reorder::ReorderGate::new(true, false),
+            crate::qos::ownership::OwnershipKind::default(),
+            super::CoherentConfig {
+                coherent_access: true,
+                is_group_scope: false,
+            },
+        );
+        let writer = [0x61; 16];
+        net.credit.match_writer(writer);
+        let data = encoded(&Keyed { id: 1, value: 1 });
+        let version = crate::dds::CdrVersion::Xcdr2;
+        net.subscriber.on_writer_heartbeat(writer, 1);
+        // Sample 1 opens the set 1..=3 and is staged.
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            1,
+            &data,
+            version,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        // The writer no longer has sample 2 (a GAP declares it): the gate passes it.
+        net.subscriber.on_writer_gap(writer, 2, 3, Vec::new());
+        // Sample 4 opens the next set, which ends the set 1..=3: it can never be whole.
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            4,
+            &data,
+            version,
+            None,
+            None,
+            Some(4),
+            None,
+            None,
+        );
+        assert_eq!(
+            net.lost(),
+            3,
+            "the discard counts the set: sample 1 staged, samples 2 and 3 never received"
+        );
+        assert!(
+            net.take_all().is_empty(),
+            "a discarded set delivers nothing"
+        );
+        // Sample 3 arrives late, after the discard.
+        net.subscriber.on_data_keyed(
+            topic,
+            writer,
+            3,
+            &data,
+            version,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        assert_eq!(
+            net.lost(),
+            3,
+            "the late member is not counted a second time"
+        );
+        assert!(
+            net.take_all().is_empty(),
+            "the late member delivers nothing"
         );
     }
 }

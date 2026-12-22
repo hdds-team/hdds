@@ -313,6 +313,166 @@ pub unsafe extern "C" fn hdds_writer_create_keyed(
     })
 }
 
+/// Create a keyed C reader (RTPS 2.5 Table 9.1 WITH_KEY), the reader side of
+/// [`hdds_writer_create_keyed`]. Its samples carry the wire key of the
+/// writer they come from; `hdds_reader_take` returns the body, as for a plain
+/// reader, and the listener functions work on it too.
+///
+/// `type_name` NULL: the reader adopts the type name of its topic, as
+/// [`hdds_reader_create_with_qos`] does. Otherwise it announces that type.
+/// There is no extensibility argument: a reader decodes each sample by its
+/// encapsulation, and the extensibility belongs to the writer's encoding.
+///
+/// # Safety
+/// - `participant` must be a valid pointer returned from `hdds_participant_create`
+/// - `topic_name` must be a valid null-terminated C string
+/// - `type_name` must be NULL or a valid null-terminated C string
+/// - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+#[no_mangle]
+pub unsafe extern "C" fn hdds_reader_create_keyed(
+    participant: *mut HddsParticipant,
+    topic_name: *const c_char,
+    type_name: *const c_char,
+    qos: *const HddsQoS,
+) -> *mut HddsDataReader {
+    if participant.is_null() || topic_name.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return ptr::null_mut();
+    };
+    let requested = match requested_type_name(type_name) {
+        Ok(requested) => requested,
+        Err(()) => return ptr::null_mut(),
+    };
+    let participant_ref = &*participant.cast::<Arc<Participant>>();
+    let qos_value = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let qos_value = sdk_reader_qos(qos_value);
+    let created = match requested {
+        Some(type_str) => participant_ref
+            .create_reader_with_type::<KeyedBytePayload>(topic_str, qos_value, type_str, None),
+        None => keyed_nameless_reader(participant_ref, topic_str, qos_value),
+    };
+    match created {
+        Ok(reader) => keyed_reader_into_handle(reader),
+        Err(e) => {
+            log::error!("Failed to create keyed reader for topic '{topic_str}': {e}");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Why a type description cannot key a reader, or `None` when it can: a
+/// struct with at least one @key member whose KeyHolder the dynamic hasher
+/// covers (see `hdds::dynamic::key_hash`). The hash of a zero sample is the
+/// check: a kind the hasher refuses fails here, at creation, never at receive.
+pub(crate) fn keyed_descriptor_refusal(
+    desc: &Arc<hdds::dynamic::TypeDescriptor>,
+) -> Option<String> {
+    match &desc.kind {
+        hdds::dynamic::TypeKind::Struct(fields) => {
+            if !fields.iter().any(|field| field.is_key) {
+                return Some("no member is marked as a key (hdds_type_builder_mark_key)".into());
+            }
+        }
+        _ => return Some("only a struct type can key a reader".into()),
+    }
+    match hdds::dynamic::DynamicData::new(desc).compute_key_hash() {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("the type has no key to hash".into()),
+        Err(error) => Some(format!("the key cannot be hashed: {error}")),
+    }
+}
+
+/// Create a keyed C reader from a type description. The
+/// description must be a struct with @key members (`hdds_type_builder_mark_key`),
+/// and a key the hasher covers; otherwise the call returns NULL and logs why.
+/// `type_name` NULL: the reader announces the description's own name.
+///
+/// This entry creates the reader, and the key extraction for samples without
+/// `PID_KEY_HASH` is attached below.
+///
+/// # Safety
+/// - `participant` must be a valid pointer returned from `hdds_participant_create`
+/// - `topic_name` must be a valid null-terminated C string
+/// - `type_name` must be NULL or a valid null-terminated C string
+/// - `desc` must be a valid pointer returned by `hdds_type_builder_build`
+/// - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+#[no_mangle]
+pub unsafe extern "C" fn hdds_reader_create_keyed_with_type(
+    participant: *mut HddsParticipant,
+    topic_name: *const c_char,
+    type_name: *const c_char,
+    desc: *const HddsTypeDescriptor,
+    qos: *const HddsQoS,
+) -> *mut HddsDataReader {
+    if participant.is_null() || topic_name.is_null() || desc.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return ptr::null_mut();
+    };
+    let desc_arc = &*desc.cast::<Arc<hdds::dynamic::TypeDescriptor>>();
+    if let Some(reason) = keyed_descriptor_refusal(desc_arc) {
+        log::error!("hdds_reader_create_keyed_with_type: topic '{topic_str}': {reason}");
+        return ptr::null_mut();
+    }
+    let requested = match requested_type_name(type_name) {
+        Ok(requested) => requested,
+        Err(()) => return ptr::null_mut(),
+    };
+    let type_str = requested.map_or_else(|| desc_arc.name.clone(), str::to_owned);
+    let participant_ref = &*participant.cast::<Arc<Participant>>();
+    let qos_value = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    // The key of a sample that carries no PID_KEY_HASH comes from its body, by
+    // the description's KeyHolder. The encapsulation identifies
+    // the byte order and the extensibility class; `key_plan` refuses what it
+    // does not map, so the reader never files a sample under a guessed key.
+    let plan = Arc::clone(desc_arc);
+    let extractor = Arc::new(
+        move |encapsulation: Option<u16>, _version: hdds::CdrVersion, body: &[u8]| {
+            match encapsulation {
+                Some(id) => crate::key_plan::key_hash_of_payload(&plan, id, body)
+                    .map_err(|error| error.to_string()),
+                None => Err("the sample carries no encapsulation header".to_string()),
+            }
+        },
+    );
+    // a dispose or unregister without PID_KEY_HASH names its instance
+    // from its serialized key (the key members only, `key_plan`).
+    let plan_for_key = Arc::clone(desc_arc);
+    let key_only = Arc::new(move |payload: &[u8]| {
+        crate::key_plan::key_hash_of_key_payload(&plan_for_key, payload)
+            .map_err(|error| error.to_string())
+    });
+    let built = participant_ref
+        .topic::<KeyedBytePayload>(topic_str)
+        .and_then(|topic| {
+            topic
+                .reader()
+                .qos(sdk_reader_qos(qos_value))
+                .with_type_name(type_str.clone())
+                .with_key_extractor(extractor)
+                .with_key_only_extractor(key_only)
+                .build()
+        });
+    match built {
+        Ok(reader) => keyed_reader_into_handle(reader),
+        Err(e) => {
+            log::error!("Failed to create keyed reader for topic '{topic_str}': {e}");
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Create a keyed serialized writer from a Publisher.
 /// See [`hdds_writer_create_keyed`] for the serialization contract.
 ///

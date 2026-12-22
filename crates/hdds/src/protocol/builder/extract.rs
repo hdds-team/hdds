@@ -572,6 +572,65 @@ pub(crate) fn extract_status_info(inline_qos: &[u8], is_le: bool) -> Option<u32>
     }
 }
 
+/// The identity an OOB service DATA's inline QoS carries: PID 0x0083, or PID
+/// 0x800f when `accepts_custom` (the reader reads that copy from the vendors
+/// `service_frame::accepts_custom_pid` names). `sn: None` is
+/// SEQUENCENUMBER_UNKNOWN, which a request carries. `None` when neither PID
+/// is present or the SN is malformed.
+pub(crate) fn extract_related_identity(
+    inline_qos: &[u8],
+    is_le: bool,
+    accepts_custom: bool,
+) -> Option<crate::dds::service_frame::WireIdentity> {
+    use crate::dds::service_frame::{
+        PID_CUSTOM_RELATED_SAMPLE_IDENTITY, PID_RELATED_SAMPLE_IDENTITY,
+    };
+    find_related_identity(inline_qos, PID_RELATED_SAMPLE_IDENTITY, is_le).or_else(|| {
+        if accepts_custom {
+            find_related_identity(inline_qos, PID_CUSTOM_RELATED_SAMPLE_IDENTITY, is_le)
+        } else {
+            None
+        }
+    })
+}
+
+fn find_related_identity(
+    inline_qos: &[u8],
+    target_pid: u16,
+    is_le: bool,
+) -> Option<crate::dds::service_frame::WireIdentity> {
+    let mut offset = 0;
+    loop {
+        if offset + 4 > inline_qos.len() {
+            return None;
+        }
+        let pid = read_u16(inline_qos, offset, is_le);
+        let len = read_u16(inline_qos, offset + 2, is_le) as usize;
+        if pid == PID_SENTINEL {
+            return None;
+        }
+        // Value: GUID (16 bytes, no byte order), SN high (i32), SN low (u32).
+        if pid == target_pid && len == 24 && offset + 4 + 24 <= inline_qos.len() {
+            let mut guid = [0u8; 16];
+            guid.copy_from_slice(&inline_qos[offset + 4..offset + 20]);
+            let high = i32::from_ne_bytes(read_u32(inline_qos, offset + 20, is_le).to_ne_bytes());
+            let low = read_u32(inline_qos, offset + 24, is_le);
+            if high == -1 && low == 0 {
+                return Some(crate::dds::service_frame::WireIdentity { guid, sn: None });
+            }
+            if high < 0 {
+                return None;
+            }
+            return Some(crate::dds::service_frame::WireIdentity {
+                guid,
+                sn: Some(((high as u64) << 32) | (low as u64)),
+            });
+        }
+        let aligned_len = (len + 3) & !3;
+        offset += 4 + aligned_len;
+    }
+}
+
 /// Extract a `SequenceNumber_t` carried in a PID from inline QoS.
 ///
 /// Wire format per RTPS v2.5 sec. 9.4.5.4.2: parameter value is `high i32`

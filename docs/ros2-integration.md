@@ -6,14 +6,14 @@ This document describes how to use HDDS as a ROS 2 middleware via `rmw_hdds`, th
 
 ## 1. Overview
 
-`rmw_hdds` is a ROS 2 middleware layer that replaces the default DDS implementation (typically CycloneDDS or FastDDS) with HDDS. It implements the `rmw` C API that the ROS 2 `rcl` layer calls into.
+`rmw_hdds` is a ROS 2 middleware layer that you can select in place of the default RMW (`rmw_fastrtps_cpp` or `rmw_cyclonedds_cpp`) through `RMW_IMPLEMENTATION`. It implements the `rmw` C API that the ROS 2 `rcl` layer calls into. What has been tested, on which distributions, is listed in [Section 7](#7-limitations).
 
 ### Architecture
 
 ```
 +-------------------------------------------+
 |            ROS 2 Application              |
-|  rclcpp / rclpy / rclrs                   |
+|  rclcpp / rclpy                           |
 +-------------------------------------------+
 |                rcl (C)                    |
 +-------------------------------------------+
@@ -22,8 +22,8 @@ This document describes how to use HDDS as a ROS 2 middleware via `rmw_hdds`, th
 |  rmw_subscription.c | rmw_wait.c |       |
 |  rmw_node.c | rmw_guard_condition.c      |
 +-------------------------------------------+
-|           hdds_cpp bridge (C++)           |
-|  bridge.cpp | codecs.hpp                  |
+|           C++ runtime (C++)               |
+|  cpp/cpp_runtime.cpp                      |
 +-------------------------------------------+
 |           hdds-c FFI (C ABI)             |
 |  crates/hdds-c/                           |
@@ -41,7 +41,7 @@ The integration spans these layers:
 | Layer | Language | Location | Purpose |
 |-------|----------|----------|---------|
 | `rmw_hdds` | C | `rmw_hdds/src/` | Implements the ROS 2 `rmw` C API. This is what ROS 2 loads. |
-| `hdds_cpp` bridge | C++ | `rmw_hdds/src/cpp/` | CDR encoding/decoding for ROS 2 message types via `rosidl_typesupport`. |
+| C++ runtime | C++ | `rmw_hdds/src/cpp/` | Accessor trampolines for C++ introspection type supports, registered at library load. |
 | `rmw-hdds` crate | Rust | `crates/rmw-hdds/` | Safe Rust wrappers around `hdds-c` FFI for context, waitset, and graph operations. |
 | `hdds-c` crate | Rust/C | `crates/hdds-c/` | C FFI bindings generated via cbindgen. Exports `hdds_rmw_context_*` functions. |
 | `hdds::rmw` module | Rust | `crates/hdds/src/rmw/` | Internal building blocks: `RmwContext`, `RmwWaitSet`, `GraphCache`. |
@@ -52,7 +52,7 @@ The integration spans these layers:
 |------|--------|-------------|
 | `RmwContext` | `hdds::rmw::context` | Owns a `Participant`, `RmwWaitSet`, graph guard, and `GraphCache`. Entry point for all rmw operations. |
 | `RmwWaitSet` | `hdds::rmw::waitset` | Condition-based wait mechanism mapping to `rmw_wait` semantics. Tracks `ConditionKey` to `ConditionHandle` mappings. |
-| `GraphCache` | `hdds::rmw::graph` | Maintains the local ROS 2 graph: nodes, publishers, subscribers, topics. Used for `ros2 node list`, `ros2 topic list`, etc. |
+| `GraphCache` | `hdds::rmw::graph` | Maintains the ROS 2 graph: nodes, publishers, subscribers, topics. Remote participants reach its topic side; its node side holds local nodes only (see [Section 7](#7-limitations)). |
 | `Context` | `rmw_hdds::Context` | Safe RAII wrapper around `HddsRmwContext*` FFI pointer. Provides `create_reader()`, `create_writer()`, `wait_for()`. |
 | `WaitSet` | `rmw_hdds::WaitSet` | Safe RAII wrapper around `HddsRmwWaitSet*`. Provides `wait()`, `wait_indices()`, `wait_for()`. |
 
@@ -65,19 +65,19 @@ the HDDS source tree with colcon.
 
 ### Prerequisites
 
-- A ROS 2 distribution: Humble, Iron or Jazzy (a per-distro build and test gate is in [`tools/docker-ros2`](../tools/docker-ros2/README.md))
-- A recent stable Rust toolchain with `cargo` on the `PATH`; 1.90 builds this release, 1.85 does not
-- CMake 3.16+ (the Humble and Iron images ship 3.22)
+- A ROS 2 distribution: Humble or Jazzy (tested by the per-distro gate in [`tools/docker-ros2`](../tools/docker-ros2/README.md)); Iron is not tested
+- A recent stable Rust toolchain with `cargo` on the `PATH` (tested with 1.92.0 and 1.100.1; see the [compatibility page](compatibility.md) for older toolchains)
+- CMake 3.16+ (the Humble image ships 3.22)
 - colcon build tools
 
 ### Building rmw_hdds
 
-The CMake build of `rmw_hdds` runs `cargo build -p rmw-hdds` itself, so no
-separate Cargo step is needed.
+The CMake build of `rmw_hdds` runs `cargo build -p rmw-hdds -p hdds-c` itself
+(the CMake file lists both crates), so no separate Cargo step is needed.
 
 ```bash
 # Clone the HDDS repository
-git clone https://git.hdds.io/hdds/hdds.git ~/hdds
+git clone https://github.com/hdds-team/hdds.git ~/hdds
 
 # Build the ROS 2 package in a workspace
 mkdir -p ~/ros2_ws && cd ~/ros2_ws
@@ -128,9 +128,10 @@ ros2 doctor --report | grep middleware
 | `HDDS_INTERFACE` | unset | Network interface name or IPv4 address, read by the engine for every participant. |
 | `HDDS_DISCOVERY_PEERS` | unset | Static peers, `host:port` of each peer's metatraffic unicast port (`7410 + 250 x domain + 2 x participant index`). `HDDS_INITIAL_PEERS` is an alias. |
 | `HDDS_MULTICAST_DISABLE` | unset | `1` or `true`: unicast-only discovery. |
+| `HDDS_SHM_DISABLE` | unset | `1` or `true`: shared-memory transport off for the node. Unset keeps it on. |
 | `HDDS_EXPORTER_DISABLE` | unset | Set to `1` to disable telemetry export. |
 
-`HDDS_MULTICAST_ADDRESS`, `HDDS_SHM_DISABLE`, `HDDS_DISCOVERY_PORT`,
+`HDDS_MULTICAST_ADDRESS`, `HDDS_DISCOVERY_PORT`,
 `HDDS_CONFIG_FILE`, `HDDS_QOS_PROFILE_PATH` and the `HDDS_SECURITY_*`
 variables are parsed by the adapter but not applied in this release. See
 [rmw_hdds Configuration](ros2/rmw-hdds/configuration.md).
@@ -222,7 +223,7 @@ The same DDS QoS compatibility rules apply. Endpoints only match if their QoS po
 
 ## 6. Performance
 
-A measured RMW comparison is published in [ROS 2 Performance](ros2/performance.md),
+A measurement of the RMW layer is published in [ROS 2 Performance](ros2/performance.md),
 with its runner shipped in the repository. No ROS 2 application, UDP or shared-memory
 figure is published. See [Benchmarks](guides/performance/benchmarks.md) for each
 published core figure with its regime and its reproducer.
@@ -231,16 +232,49 @@ published core figure with its regime and its reproducer.
 
 ## 7. Limitations
 
-### What the Gate Exercises
+### What Was Tested
 
 The per-distro gate in [`tools/docker-ros2`](../tools/docker-ros2/README.md)
 builds `rmw_hdds`, checks the exported `rmw_*` symbols against the list
-`rmw_implementation` resolves, and runs these cases across two containers:
-publish/subscribe in both start orders, static peers, `ros2 topic pub` and
-`echo`, graph queries (`ros2 node list`, `ros2 topic list`, `ros2 topic
-info`), an rclcpp talker to an rclpy listener, an `add_two_ints` service call,
-the security refusal and permissive cases, `HDDS_DOMAIN_ID` over
-`ROS_DOMAIN_ID`, `RUST_LOG`, and `rmw_take_sequence`.
+`rmw_implementation` resolves, and runs the cases below. It ran on ROS 2
+Humble and Jazzy for this release. Iron was not run.
+
+| Gate | Humble | Jazzy |
+|------|--------|-------|
+| Build and symbol check | built; 87 of 87 symbols | built; 94 of 94 symbols |
+| Single-RMW cases (`rmw_hdds` on both sides) | 30 of 31 passed | 31 of 32 passed |
+| Cross-RMW cases (against `rmw_fastrtps_cpp` and `rmw_cyclonedds_cpp`) | 38 of 42 passed | 38 of 42 passed |
+
+Single-RMW cases cover: publish/subscribe in both start orders and with static
+peers, a renamed topic, `ros2 topic pub` and `echo`, message content sent by
+`rclcpp` and compared field by field by `rclcpp` and by `rclpy`, an `add_two_ints` service call in
+both `rclcpp`/`rclpy` directions and with two clients, the security refusal and
+permissive cases, `HDDS_DOMAIN_ID` over `ROS_DOMAIN_ID`, `RUST_LOG`,
+`rmw_take_sequence`, and a clean exit on SIGINT. On Jazzy, `rmw_count_services`
+and `rmw_count_clients` are also checked; Humble's rmw API has no such
+functions.
+
+Cross-RMW cases run each node in its own container, against both other
+middlewares and in both directions: publish/subscribe on `/chatter` and on a
+renamed topic, an `add_two_ints` call with the server on either side, service
+requests and replies of 64 KiB, a three-integer service served by `rmw_hdds`,
+one `rmw_hdds` server answering clients of both other middlewares, and (against
+`rmw_cyclonedds_cpp`) an `rmw_hdds` client whose server starts late. The count
+of 42 includes control cases with both sides on the other middleware.
+
+Other pairings, QoS settings and message types have no recorded result.
+
+### Failing Cases
+
+Every case that failed in these runs is a `ros2 node list` check:
+
+| Case | What fails |
+|------|------------|
+| `graph_nodes` (single-RMW, both distros) | `ros2 node list` in one container does not show the `/talker` node of the other container. `rmw_get_node_names` reports local nodes only; remote participants do not reach the node side of the graph cache. |
+| `graph_nodes_*` (cross-RMW, 4 per distro) | `ros2 node list` does not show a node that runs on the other middleware, whether the observer is `rmw_hdds` or the other middleware. |
+
+`ros2 topic list` does show remote topics in the same setups. In the cross-RMW
+cases it also shows no `rq/` or `rr/` entry.
 
 ### Not Supported
 
@@ -253,7 +287,7 @@ the security refusal and permissive cases, `HDDS_DOMAIN_ID` over
 
 ### Known Differences from Other RMWs
 
-1. **GUID format:** HDDS uses its own GUID prefix format. Mixed-vendor deployments should be tested with `HDDS_INTEROP_DIAGNOSTICS=1`.
+1. **GUID format:** HDDS uses its own GUID prefix format. Setting `HDDS_INTEROP_DIAGNOSTICS` turns on extra interop diagnostics in the HDDS engine (RTPS submessage and SEDP dumps).
 
 2. **Type discovery:** HDDS includes XTypes v1.3 type objects in SEDP announcements by default. This is compatible with other XTypes-capable implementations but may cause warnings in implementations that do not support XTypes.
 
@@ -282,12 +316,15 @@ ros2 multicast send
 
 ### Discovery Is Slow or Incomplete
 
-`ros2 node list` and `ros2 topic list` answer after `--spin-time` seconds
-(default 1), which is shorter than an SPDP period. Give discovery time:
+`ros2 topic list` answers after `--spin-time` seconds (default 1), which is
+shorter than an SPDP period. Give discovery time:
 
 ```bash
-ros2 node list --spin-time 10
+ros2 topic list --spin-time 10
 ```
+
+`ros2 node list` is a different case: it does not show nodes that run in
+other containers or on other middlewares (see [Failing Cases](#failing-cases)).
 
 ### Discovery Issues in Docker/Kubernetes
 

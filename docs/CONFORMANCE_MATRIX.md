@@ -1,6 +1,6 @@
 # HDDS Conformance Matrix
 
-**Version:** 1.5.0
+**Version:** 1.5.1
 **Methodology:** each row names the automated tests that exercise the feature in the HDDS repository and the result of running them. A row is not a certification: it says which tests exist and that they passed in that run. Paths are relative to `crates/hdds/` in the HDDS repository.
 
 ## Implementations HDDS Interoperates With

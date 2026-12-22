@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rmw_hdds/cpp_runtime.h"
 #include "rmw_hdds/ffi.h"
 #include "rmw_hdds/types.h"
 
@@ -264,6 +265,7 @@ rmw_ret_t rmw_init(
     /* The resolved domain has to reach the participant: without this every
      * ROS 2 node landed on DDS domain 0 regardless of ROS_DOMAIN_ID. */
     struct rmw_hdds_context_t* native_ctx = NULL;
+    rmw_hdds_cpp_runtime_register();
     rmw_hdds_error_t err = rmw_hdds_context_create_with_domain(
         ctx_name, (uint32_t)resolved_domain_id, &native_ctx);
     if (err != RMW_HDDS_ERROR_OK) {

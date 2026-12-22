@@ -89,18 +89,19 @@
 //! # What fires
 //!
 //! `on_data_available`, `on_subscription_matched`, `on_sample_rejected`,
-//! `on_deadline_missed`, `on_incompatible_qos` (reader) and
+//! `on_sample_lost`, `on_deadline_missed`, `on_incompatible_qos` (reader) and
 //! `on_sample_written`, `on_publication_matched`,
 //! `on_offered_deadline_missed`, `on_offered_incompatible_qos` (writer).
 //! `on_liveliness_changed` (reader) reports LIVELINESS_CHANGED: the
 //! matched writers alive and not alive. `on_liveliness_lost` (writer)
 //! reports LIVELINESS_LOST: this writer (MANUAL_BY_PARTICIPANT,
-//! MANUAL_BY_TOPIC only) failed to assert within its lease. The core does
-//! not raise SAMPLE_LOST yet: `on_sample_lost` is accepted and never
-//! called. Matched statuses
-//! count every matching endpoint, including one of this participant: a
-//! reader and a writer of one participant match each other as they would
-//! across the network (the sample still flows and `on_data_available` fires).
+//! MANUAL_BY_TOPIC only) failed to assert within its lease.
+//! `on_sample_lost` (reader) is called when the reader counts samples as
+//! lost, with the total count and the change since the last report.
+//! Matched statuses count every matching endpoint, including one of this
+//! participant: a reader and a writer of one participant match each other
+//! as they would across the network (the sample still flows and
+//! `on_data_available` fires).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -115,10 +116,11 @@ use hdds::dds::listener::{
     RequestedIncompatibleQosStatus, SampleLostStatus, SampleRejectedReason, SampleRejectedStatus,
     SubscriptionMatchedStatus,
 };
+use hdds::dds::DDS;
 use hdds::dds::{InstanceStateMask, ReadCondition, SampleStateMask, StatusMask, ViewStateMask};
 use hdds::{DataReader, DataWriter};
 
-use super::{reader_arc_from_handle, BytePayload, HddsDataReader, HddsDataWriter, HddsError};
+use super::{BytePayload, CReader, HddsDataReader, HddsDataWriter, HddsError, PlainSample};
 
 // =============================================================================
 // C-compatible status structs
@@ -523,8 +525,9 @@ impl CallbackDrain {
 // Bridges: the Rust listeners that call the C callbacks
 // =============================================================================
 
-/// A C reader listener installed on one `DataReader<BytePayload>`.
-struct ReaderBridge {
+/// A C reader listener installed on one `DataReader<P>`: `BytePayload` for a
+/// plain reader, `KeyedBytePayload` for a keyed one.
+struct ReaderBridge<P: DDS> {
     callbacks: HddsReaderListener,
     /// Called instead of `callbacks.on_data_available` when set.
     on_data_available_ex: HddsOnDataAvailableEx,
@@ -535,7 +538,7 @@ struct ReaderBridge {
     /// The reader this listener is installed on, for the adapter. Weak: the
     /// handle owns the reader, and removing this listener (which every destroy
     /// path does before releasing the handle) waits for its callbacks.
-    reader: Weak<DataReader<BytePayload>>,
+    reader: Weak<DataReader<P>>,
     /// The NOT_READ ReadCondition the adapter reads with, created on first use.
     accepted_condition: Mutex<Option<Arc<ReadCondition>>>,
     /// Set while one thread holds the forwarding role (see
@@ -579,10 +582,10 @@ pub(crate) fn group_scope_refusals(reader: *mut HddsDataReader) -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(reader as usize))
-        .map_or(0, |bridge| bridge.scope_refusals.load(Ordering::SeqCst))
+        .map_or(0, |bridge| bridge.scope_refusals())
 }
 
-impl ReaderBridge {
+impl<P: PlainSample + DDS + Clone> ReaderBridge<P> {
     /// The statuses this listener reports: those with a callback.
     fn mask(&self) -> StatusMask {
         let c = &self.callbacks;
@@ -629,7 +632,7 @@ pub(crate) fn rejected_reason_code(reason: SampleRejectedReason) -> u32 {
     }
 }
 
-impl ReaderBridge {
+impl<P: PlainSample + DDS + Clone> ReaderBridge<P> {
     /// Hand one sample's bytes to the payload callback (`_ex` when installed).
     fn deliver_payload(&self, sample: &BytePayload) {
         if let Some(cb) = self.on_data_available_ex {
@@ -736,7 +739,7 @@ impl ReaderBridge {
             let full = batch.len() == ACCEPTED_BATCH;
             for (sample, _info) in batch {
                 if let Some(sample) = sample {
-                    self.deliver_payload(&sample);
+                    self.deliver_payload(sample.plain());
                 }
             }
             if !full {
@@ -764,10 +767,7 @@ impl ReaderBridge {
 
     /// The NOT_READ ReadCondition of this reader, created on first use. Created
     /// outside the slot's lock; a concurrent creator's extra one is dropped.
-    fn accepted_condition(
-        &self,
-        reader: &Arc<DataReader<BytePayload>>,
-    ) -> Option<Arc<ReadCondition>> {
+    fn accepted_condition(&self, reader: &Arc<DataReader<P>>) -> Option<Arc<ReadCondition>> {
         if let Some(condition) = self
             .accepted_condition
             .lock()
@@ -795,9 +795,11 @@ impl ReaderBridge {
     }
 }
 
-impl DataReaderListener<BytePayload> for ReaderBridge {
-    fn on_data_available(&self, sample: &BytePayload) {
-        self.deliver_payload(sample);
+impl<P: PlainSample + DDS + Clone + Send + Sync + 'static> DataReaderListener<P>
+    for ReaderBridge<P>
+{
+    fn on_data_available(&self, sample: &P) {
+        self.deliver_payload(sample.plain());
     }
 
     fn on_data_available_notification(&self) {
@@ -1008,9 +1010,30 @@ impl DataWriterListener<BytePayload> for WriterBridge {
 /// the slot and the registry always name the same bridge. A drain never
 /// runs under it: a callback that installs a listener on another reader
 /// must not wait behind a removal that waits for that callback.
-fn reader_bridges() -> &'static Mutex<HashMap<usize, Arc<ReaderBridge>>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, Arc<ReaderBridge>>>> = OnceLock::new();
+fn reader_bridges() -> &'static Mutex<HashMap<usize, Arc<dyn ReaderBridgeEntry>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<dyn ReaderBridgeEntry>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What the reader table needs from a bridge, whatever the reader's sample type.
+trait ReaderBridgeEntry: Send + Sync {
+    /// Passes refused for GROUP scope so far.
+    #[cfg(test)]
+    fn scope_refusals(&self) -> usize;
+    /// Stops the callbacks and waits for the running ones; returns `user_data`.
+    fn retire(&self) -> *mut c_void;
+}
+
+impl<P: PlainSample + DDS + Clone + Send + Sync + 'static> ReaderBridgeEntry for ReaderBridge<P> {
+    #[cfg(test)]
+    fn scope_refusals(&self) -> usize {
+        self.scope_refusals.load(Ordering::SeqCst)
+    }
+
+    fn retire(&self) -> *mut c_void {
+        self.drain.deactivate_and_drain();
+        self.callbacks.user_data
+    }
 }
 
 /// See [`reader_bridges`].
@@ -1033,17 +1056,34 @@ unsafe fn reader_replace(
         HddsOnDataAvailableNotify,
     )>,
 ) -> Option<*mut c_void> {
-    let reader_ref = &*reader.cast::<DataReader<BytePayload>>();
+    // The handle is a plain or a keyed reader (see `CReader`); the bridge is
+    // generic over the sample type, so both kinds get the same listener.
     let key = reader as usize;
+    match &*reader.cast::<CReader>() {
+        CReader::Plain(r) => replace_bridge(Arc::clone(r), key, listener),
+        CReader::Keyed(r) => replace_bridge(Arc::clone(r), key, listener),
+    }
+}
+
+/// [`reader_replace`] for one reader of sample type `P`.
+fn replace_bridge<P: PlainSample + DDS + Clone + Send + Sync + 'static>(
+    reader: Arc<DataReader<P>>,
+    key: usize,
+    listener: Option<(
+        HddsReaderListener,
+        HddsOnDataAvailableEx,
+        HddsOnDataAvailableNotify,
+    )>,
+) -> Option<*mut c_void> {
     let previous = {
         let mut map = reader_bridges().lock().unwrap_or_else(|e| e.into_inner());
         match listener {
             Some((callbacks, on_data_available_ex, on_data_available_notify)) => {
-                let bridge = Arc::new(ReaderBridge {
+                let bridge = Arc::new(ReaderBridge::<P> {
                     callbacks,
                     on_data_available_ex,
                     on_data_available_notify,
-                    reader: Arc::downgrade(&reader_arc_from_handle(reader)),
+                    reader: Arc::downgrade(&reader),
                     accepted_condition: Mutex::new(None),
                     forwarding: AtomicBool::new(false),
                     again: AtomicBool::new(false),
@@ -1051,26 +1091,20 @@ unsafe fn reader_replace(
                     drain: CallbackDrain::new(key),
                 });
                 let mask = bridge.mask();
-                let previous = map.insert(key, Arc::clone(&bridge));
-                reader_ref.set_listener(
-                    Some(bridge as Arc<dyn DataReaderListener<BytePayload>>),
-                    mask,
-                );
+                let previous = map.insert(key, Arc::clone(&bridge) as Arc<dyn ReaderBridgeEntry>);
+                reader.set_listener(Some(bridge as Arc<dyn DataReaderListener<P>>), mask);
                 previous
             }
             None => {
                 let previous = map.remove(&key);
                 if previous.is_some() {
-                    reader_ref.set_listener(None, StatusMask::NONE);
+                    reader.set_listener(None, StatusMask::NONE);
                 }
                 previous
             }
         }
     };
-    previous.map(|previous| {
-        previous.drain.deactivate_and_drain();
-        previous.callbacks.user_data
-    })
+    previous.map(|previous| previous.retire())
 }
 
 /// See [`reader_replace`].

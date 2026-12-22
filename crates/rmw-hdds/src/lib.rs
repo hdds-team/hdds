@@ -18,20 +18,26 @@ use crate::util::map_ready_indices;
 use hdds::rmw::waitset::ConditionKey;
 use hdds::xtypes::builder::rosidl_message_type_support_t;
 use hdds_c::{
-    hdds_guard_condition_release, hdds_guard_condition_set_trigger, hdds_rmw_context_attach_reader,
-    hdds_rmw_context_bind_topic_type, hdds_rmw_context_create, hdds_rmw_context_create_reader,
-    hdds_rmw_context_create_reader_with_qos, hdds_rmw_context_create_with_domain,
+    hdds_guard_condition_release, hdds_guard_condition_set_trigger,
+    hdds_guard_condition_take_trigger, hdds_rmw_context_attach_reader,
+    hdds_rmw_context_bind_topic_type_with_hash, hdds_rmw_context_create,
+    hdds_rmw_context_create_reader, hdds_rmw_context_create_reader_with_qos,
+    hdds_rmw_context_create_service_reader_with_qos,
+    hdds_rmw_context_create_service_writer_with_qos, hdds_rmw_context_create_with_domain,
     hdds_rmw_context_create_writer, hdds_rmw_context_create_writer_with_qos,
     hdds_rmw_context_destroy, hdds_rmw_context_destroy_reader, hdds_rmw_context_destroy_writer,
     hdds_rmw_context_detach_reader, hdds_rmw_context_domain_id,
     hdds_rmw_context_graph_guard_condition, hdds_rmw_context_graph_guard_key,
     hdds_rmw_context_publish, hdds_rmw_context_register_node,
-    hdds_rmw_context_register_publisher_endpoint, hdds_rmw_context_register_subscription_endpoint,
-    hdds_rmw_context_unregister_node, hdds_rmw_context_unregister_publisher_endpoint,
+    hdds_rmw_context_register_publisher_endpoint_with_hash,
+    hdds_rmw_context_register_subscription_endpoint_with_hash, hdds_rmw_context_unregister_node,
+    hdds_rmw_context_unregister_publisher_endpoint,
     hdds_rmw_context_unregister_subscription_endpoint, hdds_rmw_context_wait_readers,
-    hdds_rmw_waitset_attach_reader, hdds_rmw_waitset_create, hdds_rmw_waitset_destroy,
-    hdds_rmw_waitset_detach_reader, hdds_rmw_waitset_wait, HddsDataReader, HddsDataWriter,
+    hdds_rmw_waitset_attach_guard_condition, hdds_rmw_waitset_attach_reader,
+    hdds_rmw_waitset_create, hdds_rmw_waitset_destroy, hdds_rmw_waitset_detach_condition,
+    hdds_rmw_waitset_detach_reader, hdds_rmw_waitset_wait_guards, HddsDataReader, HddsDataWriter,
     HddsError, HddsGuardCondition, HddsQoS, HddsRmwContext, HddsRmwQosProfile, HddsRmwWaitSet,
+    HddsRosTypeHash,
 };
 use thiserror::Error;
 
@@ -266,6 +272,7 @@ impl Context {
         &self,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: *const HddsRosTypeHash,
     ) -> Result<(), Error> {
         if type_support.is_null() {
             return Err(Error::InvalidArgument);
@@ -273,7 +280,12 @@ impl Context {
 
         let ctopic = CString::new(topic)?;
         let err = unsafe {
-            hdds_rmw_context_bind_topic_type(self.ptr.as_ptr(), ctopic.as_ptr(), type_support)
+            hdds_rmw_context_bind_topic_type_with_hash(
+                self.ptr.as_ptr(),
+                ctopic.as_ptr(),
+                type_support,
+                type_hash,
+            )
         };
         map_error(err)
     }
@@ -316,6 +328,66 @@ impl Context {
         };
         map_error(err)?;
         NonNull::new(writer)
+            .map(|nn| nn.as_ptr())
+            .ok_or(Error::NullPointer)
+    }
+
+    /// Create a DataWriter for a ROS 2 service request or reply on this
+    /// context (its samples are service frames).
+    ///
+    /// # Safety
+    ///
+    /// `qos` must be a valid, non-null pointer to a live QoS structure.
+    pub unsafe fn create_service_writer_with_qos(
+        &self,
+        topic: &str,
+        qos: *const HddsQoS,
+    ) -> Result<*mut HddsDataWriter, Error> {
+        if qos.is_null() {
+            return Err(Error::InvalidArgument);
+        }
+        let ctopic = CString::new(topic)?;
+        let mut writer = std::ptr::null_mut();
+        let err = unsafe {
+            hdds_rmw_context_create_service_writer_with_qos(
+                self.ptr.as_ptr(),
+                ctopic.as_ptr(),
+                qos,
+                &mut writer,
+            )
+        };
+        map_error(err)?;
+        NonNull::new(writer)
+            .map(|nn| nn.as_ptr())
+            .ok_or(Error::NullPointer)
+    }
+
+    /// Create a DataReader for a ROS 2 service request or reply on this
+    /// context.
+    ///
+    /// # Safety
+    ///
+    /// `qos` must be a valid, non-null pointer to a live QoS structure.
+    pub unsafe fn create_service_reader_with_qos(
+        &self,
+        topic: &str,
+        qos: *const HddsQoS,
+    ) -> Result<*mut HddsDataReader, Error> {
+        if qos.is_null() {
+            return Err(Error::InvalidArgument);
+        }
+        let ctopic = CString::new(topic)?;
+        let mut reader = std::ptr::null_mut();
+        let err = unsafe {
+            hdds_rmw_context_create_service_reader_with_qos(
+                self.ptr.as_ptr(),
+                ctopic.as_ptr(),
+                qos,
+                &mut reader,
+            )
+        };
+        map_error(err)?;
+        NonNull::new(reader)
             .map(|nn| nn.as_ptr())
             .ok_or(Error::NullPointer)
     }
@@ -381,12 +453,14 @@ impl Context {
     /// # Safety
     ///
     /// `type_support` must be a valid, non-null pointer to a live type support structure.
+    #[allow(clippy::too_many_arguments)] // mirrors the C entry point: one argument per wire field
     pub unsafe fn register_publisher_endpoint(
         &self,
         name: &str,
         namespace_: &str,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: *const HddsRosTypeHash,
         gid: &[u8],
         qos_profile: &HddsRmwQosProfile,
     ) -> Result<(), Error> {
@@ -401,12 +475,13 @@ impl Context {
         let cnamespace = CString::new(namespace_)?;
         let ctopic = CString::new(topic)?;
         map_error(unsafe {
-            hdds_rmw_context_register_publisher_endpoint(
+            hdds_rmw_context_register_publisher_endpoint_with_hash(
                 self.ptr.as_ptr(),
                 cname.as_ptr(),
                 cnamespace.as_ptr(),
                 ctopic.as_ptr(),
                 type_support,
+                type_hash,
                 gid.as_ptr(),
                 qos_profile as *const HddsRmwQosProfile,
             )
@@ -443,12 +518,14 @@ impl Context {
     /// # Safety
     ///
     /// `type_support` must be a valid, non-null pointer to a live type support structure.
+    #[allow(clippy::too_many_arguments)] // mirrors the C entry point: one argument per wire field
     pub unsafe fn register_subscription_endpoint(
         &self,
         name: &str,
         namespace_: &str,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: *const HddsRosTypeHash,
         gid: &[u8],
         qos_profile: &HddsRmwQosProfile,
     ) -> Result<(), Error> {
@@ -463,12 +540,13 @@ impl Context {
         let cnamespace = CString::new(namespace_)?;
         let ctopic = CString::new(topic)?;
         map_error(unsafe {
-            hdds_rmw_context_register_subscription_endpoint(
+            hdds_rmw_context_register_subscription_endpoint_with_hash(
                 self.ptr.as_ptr(),
                 cname.as_ptr(),
                 cnamespace.as_ptr(),
                 ctopic.as_ptr(),
                 type_support,
+                type_hash,
                 gid.as_ptr(),
                 qos_profile as *const HddsRmwQosProfile,
             )
@@ -522,6 +600,7 @@ impl Context {
         Ok(WaitOutcome {
             readers: result,
             guard_triggered: guard_hit,
+            guard_keys: Vec::new(),
         })
     }
 
@@ -566,6 +645,11 @@ impl GraphGuard {
     /// Set the guard trigger value.
     pub fn set_trigger(&self, active: bool) {
         unsafe { hdds_guard_condition_set_trigger(self.ptr, active) };
+    }
+
+    /// Clear the guard trigger and return the value it held, in one step.
+    pub fn take_trigger(&self) -> bool {
+        unsafe { hdds_guard_condition_take_trigger(self.ptr) }
     }
 
     /// Access the raw pointer.
@@ -615,28 +699,82 @@ impl WaitSet {
         map_error(err)
     }
 
+    /// Attach a guard condition to this waitset. Returns the attachment key.
+    ///
+    /// # Safety
+    ///
+    /// `guard` must be a valid, non-null pointer to a live guard condition.
+    pub unsafe fn attach_guard(&self, guard: *const HddsGuardCondition) -> Result<u64, Error> {
+        let mut key = 0u64;
+        let err =
+            unsafe { hdds_rmw_waitset_attach_guard_condition(self.ptr.as_ptr(), guard, &mut key) };
+        map_error(err).map(|_| key)
+    }
+
+    /// Detach a condition from this waitset by the key `attach_guard` returned.
+    pub fn detach_condition(&self, key: u64) -> Result<(), Error> {
+        let err = unsafe { hdds_rmw_waitset_detach_condition(self.ptr.as_ptr(), key) };
+        map_error(err)
+    }
+
     /// Wait for readers/guard activity.
-    pub fn wait(&self, timeout: Option<Duration>) -> Result<WaitOutcome, Error> {
-        let mut readers: [*mut HddsDataReader; DEFAULT_MAX_READERS] =
-            [std::ptr::null_mut(); DEFAULT_MAX_READERS];
+    ///
+    /// `max_readers` is the number of readers the caller attached to this wait set
+    /// for this call. Every one of them may be ready at once, so the buffer is
+    /// sized from it: a wait never truncates or refuses a ready reader.
+    pub fn wait_with_capacity(
+        &self,
+        timeout: Option<Duration>,
+        max_readers: usize,
+    ) -> Result<WaitOutcome, Error> {
+        self.wait_with_guards(timeout, max_readers, 0)
+    }
+
+    /// Wait for readers/guard activity and report the attached guards that fired.
+    ///
+    /// `max_guards` is the number of guard keys the caller has room for. A guard
+    /// that fired beyond that is not reported and keeps its trigger.
+    pub fn wait_with_guards(
+        &self,
+        timeout: Option<Duration>,
+        max_readers: usize,
+        max_guards: usize,
+    ) -> Result<WaitOutcome, Error> {
+        let mut readers: Vec<*mut HddsDataReader> = vec![std::ptr::null_mut(); max_readers];
+        let out_readers = if max_readers == 0 {
+            std::ptr::null_mut()
+        } else {
+            readers.as_mut_ptr()
+        };
+        let mut guard_keys: Vec<u64> = vec![0; max_guards];
+        let out_guard_keys = if max_guards == 0 {
+            std::ptr::null_mut()
+        } else {
+            guard_keys.as_mut_ptr()
+        };
         let mut len = 0usize;
+        let mut guard_len = 0usize;
         let mut guard_hit = false;
         let err = unsafe {
-            hdds_rmw_waitset_wait(
+            hdds_rmw_waitset_wait_guards(
                 self.ptr.as_ptr(),
                 duration_to_ns(timeout),
-                readers.as_mut_ptr(),
-                readers.len(),
+                out_readers,
+                max_readers,
                 &mut len,
                 &mut guard_hit,
+                out_guard_keys,
+                max_guards,
+                &mut guard_len,
             )
         };
         map_error(err)?;
-        let mut result = Vec::with_capacity(len);
-        result.extend_from_slice(&readers[..len]);
+        readers.truncate(len);
+        guard_keys.truncate(guard_len);
         Ok(WaitOutcome {
-            readers: result,
+            readers,
             guard_triggered: guard_hit,
+            guard_keys,
         })
     }
 
@@ -646,7 +784,7 @@ impl WaitSet {
         subscriptions: &[*mut HddsDataReader],
         timeout: Option<Duration>,
     ) -> Result<(Vec<usize>, bool), Error> {
-        let outcome = self.wait(timeout)?;
+        let outcome = self.wait_with_capacity(timeout, subscriptions.len())?;
         let indices =
             map_ready_indices(subscriptions, &outcome.readers).map_err(Error::from_hdds)?;
         Ok((indices, outcome.guard_triggered))
@@ -688,6 +826,8 @@ pub struct WaitOutcome {
     pub readers: Vec<*mut HddsDataReader>,
     /// Whether the participant graph guard triggered.
     pub guard_triggered: bool,
+    /// Keys of the other attached guards that triggered (graph guard excluded).
+    pub guard_keys: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -740,11 +880,17 @@ mod tests {
 
             waitset.attach_reader(reader).expect("attach");
 
-            // Guard wakeup should propagate through waitset wait as guard triggered flag
+            // The wait set watches the graph guard because it was given it; the
+            // wakeup then propagates through the wait as the guard triggered flag.
             let guard_handle = ctx.graph_guard().expect("guard");
+            waitset
+                .attach_guard(guard_handle.as_ptr())
+                .expect("attach the graph guard");
             guard_handle.set_trigger(true);
 
-            let outcome = waitset.wait(Some(Duration::from_millis(1))).expect("wait");
+            let outcome = waitset
+                .wait_with_capacity(Some(Duration::from_millis(1)), 1)
+                .expect("wait");
             assert!(outcome.guard_triggered);
 
             let wait_result = waitset

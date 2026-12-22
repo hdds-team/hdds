@@ -20,7 +20,7 @@ pub use ros::{
     rosidl_message_type_support_t, rosidl_runtime_c__message_initialization, rosidl_type_hash_t,
     rosidl_typesupport_introspection_c__MessageMember,
     rosidl_typesupport_introspection_c__MessageMembers, set_ros_introspection_layout,
-    RosIntrospectionLayout, RosMessageMetadata,
+    RosIntrospectionLayout, RosMessageMetadata, TypesupportFlavour,
 };
 
 #[cfg(test)]

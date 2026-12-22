@@ -99,6 +99,11 @@ emit_record_layouts() {
     emit_ast_surface ros2-rpc -DHDDS_WITH_RPC -DHDDS_WITH_ROS2 -I"$ROS2_STUBS"
     emit_record_layouts ros2-rpc -DHDDS_WITH_RPC -DHDDS_WITH_ROS2 -I"$ROS2_STUBS"
 
+    # The optional security API is declared under HDDS_WITH_SECURITY; without
+    # this mode its exported symbols look undeclared to the header check.
+    emit_ast_surface security -DHDDS_WITH_SECURITY
+    emit_record_layouts security -DHDDS_WITH_SECURITY
+
     clang -x c -std=c11 -dM -E "$HEADER" |
         awk '$2 ~ /^HDDS_/ && $2 != "HDDS_H" {
             sub(/^#define[[:space:]]+/, "")

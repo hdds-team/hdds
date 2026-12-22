@@ -87,9 +87,9 @@ pub const SEDP_UNICAST_OFFSET: u16 = 10;
 /// USER port = `PORT_BASE + USER_UNICAST_OFFSET + domain_offset + participant_offset`
 pub const USER_UNICAST_OFFSET: u16 = 11;
 
-/// Offset for user data multicast (non-standard, FastDDS compat)
+/// Offset d2 for user data multicast (DDSI-RTPS 2.5 9.6.2.3 default).
 ///
-/// FastDDS uses 7401 for user data multicast (non-RTPS standard).
+/// User data multicast port = `PORT_BASE + d2 + DOMAIN_ID_GAIN x domain_id`.
 pub const DATA_MULTICAST_OFFSET: u16 = 1;
 
 // =======================================================================
@@ -102,10 +102,9 @@ pub const DATA_MULTICAST_OFFSET: u16 = 1;
 /// RTPS spec: `PORT_BASE + (DOMAIN_ID_GAIN x 0) = 7400`
 pub const SPDP_MULTICAST_PORT_DOMAIN0: u16 = PORT_BASE;
 
-/// Port multicast user data (domain 0, FastDDS compat)
+/// Port multicast user data (domain 0)
 ///
-/// **Non-standard** : `PORT_BASE + 1 = 7401`
-/// Used for user data multicast (domain 0).
+/// RTPS spec: `PORT_BASE + d2 + (DOMAIN_ID_GAIN x 0) = 7401`
 pub const DATA_MULTICAST_PORT_DOMAIN0: u16 = PORT_BASE + DATA_MULTICAST_OFFSET;
 
 /// Port unicast SEDP (domain 0, participant 0)

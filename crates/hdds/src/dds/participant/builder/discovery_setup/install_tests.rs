@@ -83,8 +83,13 @@ impl Subscriber for WakeCounter {
 #[test]
 fn the_match_registry_is_installed_before_any_discovery_step_consults_it() {
     let _ = order_probe::take();
+    // A leased domain, not a literal: this participant is real and binds the
+    // RTPS ports of participant id 0, so a concurrent test handed the same
+    // domain by the pool cannot bind at all. The lease is held for as long as
+    // the participant lives.
+    let domain = crate::test_support::domains::unique_domain();
     let participant = crate::dds::Participant::builder("install_order")
-        .domain_id(227)
+        .domain_id(domain.id())
         .build()
         .expect("fixture: a participant builds on loopback");
     let steps = order_probe::take();

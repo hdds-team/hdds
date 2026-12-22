@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use hdds::dynamic::{
     decode_dynamic_with_version, encode_dynamic_with_version, DynamicData, PrimitiveKind,
-    TypeDescriptor, TypeDescriptorBuilder,
+    TypeDescriptor, TypeDescriptorBuilder, TypeKind,
 };
 
 use crate::HddsError;
@@ -110,6 +110,10 @@ pub struct HddsDynamicData {
 struct TypeBuilderWrapper {
     builder: Option<TypeDescriptorBuilder>,
     names: HashSet<String>,
+    /// Members marked with `hdds_type_builder_mark_key`, applied at build.
+    keys: Vec<String>,
+    /// Set by `hdds_type_builder_set_extensibility`; the default is Appendable.
+    extensibility: Option<hdds::dynamic::Extensibility>,
 }
 
 // =============================================================================
@@ -131,6 +135,8 @@ pub unsafe extern "C" fn hdds_type_builder_new(name: *const c_char) -> *mut Hdds
     let wrapper = TypeBuilderWrapper {
         builder: Some(TypeDescriptorBuilder::new(name_str)),
         names: HashSet::new(),
+        keys: Vec::new(),
+        extensibility: None,
     };
     Box::into_raw(Box::new(wrapper)).cast::<HddsTypeBuilder>()
 }
@@ -275,8 +281,70 @@ pub unsafe extern "C" fn hdds_type_builder_build(
     let Some(b) = wrapper.builder.take() else {
         return ptr::null_mut();
     };
-    let desc = Arc::new(b.build());
+    let mut built = b.build();
+    if let Some(extensibility) = wrapper.extensibility {
+        built.extensibility = extensibility;
+    }
+    // Every name in `keys` was checked against `names` by mark_key, so each one
+    // is a member of this struct: mark it as a @key member.
+    if let TypeKind::Struct(fields) = &mut built.kind {
+        for field in fields.iter_mut() {
+            if wrapper.keys.contains(&field.name) {
+                field.is_key = true;
+            }
+        }
+    }
+    let desc = Arc::new(built);
     Box::into_raw(Box::new(desc)).cast::<HddsTypeDescriptor>()
+}
+
+/// Set the extensibility of the type being built: `kind` is
+/// one of the HDDS_EXTENSIBILITY_* codes (FINAL, APPENDABLE, MUTABLE). Additive:
+/// without a call the type is APPENDABLE, as before.
+///
+/// # Safety
+/// - `builder` must be a valid, unconsumed builder.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_type_builder_set_extensibility(
+    builder: *mut HddsTypeBuilder,
+    kind: u32,
+) -> HddsError {
+    if builder.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let Some(extensibility) = crate::extensibility_from_c(kind) else {
+        return HddsError::HddsInvalidArgument;
+    };
+    let wrapper = &mut *builder.cast::<TypeBuilderWrapper>();
+    wrapper.extensibility = Some(extensibility);
+    HddsError::HddsOk
+}
+
+/// Mark a field already added to the builder as a @key member.
+///
+/// The key is the members marked, in declaration order (the KeyHolder order).
+/// `name` must name a field added before this call, and each field is marked
+/// at most once. Additive: `hdds_type_builder_add_field` is unchanged.
+///
+/// # Safety
+/// - `builder` must be a valid, unconsumed builder. `name` must be null-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_type_builder_mark_key(
+    builder: *mut HddsTypeBuilder,
+    name: *const c_char,
+) -> HddsError {
+    if builder.is_null() || name.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let Ok(name_str) = CStr::from_ptr(name).to_str() else {
+        return HddsError::HddsInvalidArgument;
+    };
+    let wrapper = &mut *builder.cast::<TypeBuilderWrapper>();
+    if !wrapper.names.contains(name_str) || wrapper.keys.iter().any(|k| k == name_str) {
+        return HddsError::HddsInvalidArgument;
+    }
+    wrapper.keys.push(name_str.to_owned());
+    HddsError::HddsOk
 }
 
 /// Destroy a type builder without building.

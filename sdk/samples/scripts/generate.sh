@@ -37,7 +37,7 @@ else
         echo "Usage: $0 [path_to_hdds_gen]"
         echo ""
         echo "  No argument and no hddsgen on PATH. Install it first:"
-        echo "    git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen"
+        echo "    git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen"
         echo "  or pass the root of a built hdds_gen checkout."
         exit 1
     fi

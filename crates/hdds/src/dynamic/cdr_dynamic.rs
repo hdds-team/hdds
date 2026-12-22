@@ -86,6 +86,45 @@ fn collection_element_needs_dheader(kind: &TypeKind) -> bool {
     }
 }
 
+/// How much storage to reserve up front for a collection's elements.
+///
+/// A sequence length is read off the wire and an array's length comes from a
+/// peer's announced type, so neither bounds an allocation on its own: a
+/// four-byte length of `0xFFFF_FFFF` would ask for tens of gigabytes before
+/// a single element is read. Each element occupies at least one byte, so the
+/// remaining payload is an upper bound on how many can possibly follow. The
+/// count itself still drives the decode loop, which fails on the first byte
+/// it cannot read; only the reservation is clamped, so a well-formed
+/// collection still allocates exactly once.
+fn reserve_elements(count: usize, available: usize) -> usize {
+    count.min(available)
+}
+
+/// How many values one sample is allowed to produce, decoded or skipped.
+///
+/// Bounding each collection against the bytes that remain does not bound the
+/// work: an element that encodes to nothing consumes nothing, so nested
+/// collections of such elements multiply without ever running the buffer
+/// down, and a truncated member fills a fixed array from its *declared*
+/// length rather than from the wire. A single budget for the whole sample
+/// bounds the total however the nesting is arranged.
+///
+/// Only work that consumes no bytes is charged against it. Anything that
+/// reads the payload is already bounded by the payload: each byte is
+/// consumed once, so a sample of N bytes cannot hold more than N values that
+/// occupy anything. What is left to bound is the work that reads nothing --
+/// empty elements, and the defaults a truncated sample falls back on -- and
+/// that is what this counts.
+///
+/// The floor is deliberately roomy: a conformant sample may legitimately
+/// default a `float[4105]` member, or carry thousands of empty elements, and
+/// refusing those would be a worse defect than the one being prevented. It
+/// still refuses the declarations that stand in for a payload, which are
+/// orders of magnitude larger.
+fn value_budget(payload_len: usize) -> usize {
+    payload_len.saturating_mul(2).saturating_add(1 << 16)
+}
+
 /// Errors for dynamic CDR operations.
 #[derive(Debug)]
 pub enum DynamicCdrError {
@@ -190,6 +229,11 @@ fn discriminator_i64_to_dv(disc: i64, kind: &TypeKind) -> DynamicValue {
                 i32::try_from(disc.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0),
             ),
             PrimitiveKind::I64 => DynamicValue::I64(disc),
+            // A `switch(char)` union: the label is the character's code, and
+            // the wire form is the one byte `Char` encodes.
+            PrimitiveKind::Char => DynamicValue::Char(char::from(
+                u8::try_from(disc.clamp(0, i64::from(u8::MAX))).unwrap_or(0),
+            )),
             _ => DynamicValue::I32(
                 i32::try_from(disc.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0),
             ),
@@ -225,8 +269,13 @@ fn dv_to_discriminator_i64(dv: &DynamicValue) -> i64 {
         DynamicValue::I16(v) => *v as i64,
         DynamicValue::I32(v) => *v as i64,
         DynamicValue::I64(v) => *v,
+        // A `switch(char)` union selects on the character's code.
+        DynamicValue::Char(v) => i64::from(u32::from(*v)),
         // Enum discriminator (nonBasic discriminator in IDL).
         DynamicValue::Enum(v, _) => *v,
+        // Every other kind: `LayoutWalk` refuses a discriminator this
+        // conversion does not cover, because 0 here would select the branch
+        // labelled 0 whatever the writer wrote, with no error anywhere.
         _ => 0,
     }
 }
@@ -236,10 +285,25 @@ fn dv_to_discriminator_i64(dv: &DynamicValue) -> i64 {
 /// Used for XCDR1 appendable widening: when a cleanly truncated sample runs
 /// out before the reader's trailing members, those members take their
 /// defaults (numeric 0, false, empty string/sequence, recursive member
-/// defaults for composites). Total over `TypeKind`: every kind yields its
-/// closest empty representation, no error path.
-fn default_value_for_kind(kind: &TypeKind) -> DynamicValue {
-    match kind {
+/// defaults for composites). Every kind yields its closest empty
+/// representation.
+///
+/// Charged against the sample's value budget, because a default costs no
+/// wire bytes at all: a fixed array fills from its *declared* length, so a
+/// peer-announced `T[1000000][1000000]` would otherwise materialise a
+/// million million values out of an empty buffer. The reservation is held to
+/// the remaining budget for the same reason.
+fn default_value_for_kind(
+    kind: &TypeKind,
+    budget: &mut usize,
+) -> Result<DynamicValue, DynamicCdrError> {
+    let Some(left) = budget.checked_sub(1) else {
+        return Err(DynamicCdrError::InvalidData(
+            "sample declares more default values than its payload can describe".to_string(),
+        ));
+    };
+    *budget = left;
+    Ok(match kind {
         TypeKind::Primitive(p) => match p {
             PrimitiveKind::Bool => DynamicValue::Bool(false),
             PrimitiveKind::Byte | PrimitiveKind::U8 => DynamicValue::U8(0),
@@ -259,18 +323,24 @@ fn default_value_for_kind(kind: &TypeKind) -> DynamicValue {
             PrimitiveKind::String { .. } => DynamicValue::String(String::new()),
             PrimitiveKind::WString { .. } => DynamicValue::WString(String::new()),
         },
-        TypeKind::Struct(fields) => DynamicValue::Struct(
-            fields
-                .iter()
-                .map(|f| (f.name.clone(), default_value_for_kind(&f.type_desc.kind)))
-                .collect(),
-        ),
+        TypeKind::Struct(fields) => {
+            let mut map = std::collections::HashMap::with_capacity(fields.len());
+            for f in fields {
+                map.insert(
+                    f.name.clone(),
+                    default_value_for_kind(&f.type_desc.kind, budget)?,
+                );
+            }
+            DynamicValue::Struct(map)
+        }
         TypeKind::Sequence(_) => DynamicValue::Sequence(Vec::new()),
-        TypeKind::Array(arr) => DynamicValue::Array(
-            (0..arr.length)
-                .map(|_| default_value_for_kind(&arr.element_type.kind))
-                .collect(),
-        ),
+        TypeKind::Array(arr) => {
+            let mut items = Vec::with_capacity(reserve_elements(arr.length, *budget));
+            for _ in 0..arr.length {
+                items.push(default_value_for_kind(&arr.element_type.kind, budget)?);
+            }
+            DynamicValue::Array(items)
+        }
         TypeKind::Enum(e) => {
             // Default literal (defaultLiteral="true" or the first variant),
             // mirroring the try-construct UseDefault path in decoding.
@@ -285,18 +355,56 @@ fn default_value_for_kind(kind: &TypeKind) -> DynamicValue {
             // matching branch default when a case (or default case) covers
             // it; otherwise discriminator only, same no-case representation
             // the decoder uses for an unmatched discriminator.
-            let disc = dv_to_discriminator_i64(&default_value_for_kind(&u.discriminator.kind));
+            let disc =
+                dv_to_discriminator_i64(&default_value_for_kind(&u.discriminator.kind, budget)?);
             match u.case_by_discriminator(disc) {
                 Some(case) => DynamicValue::Union(
                     disc,
                     case.name.clone(),
-                    Box::new(default_value_for_kind(&case.type_desc.kind)),
+                    Box::new(default_value_for_kind(&case.type_desc.kind, budget)?),
                 ),
                 None => DynamicValue::Union(disc, String::new(), Box::new(DynamicValue::Null)),
             }
         }
-        TypeKind::Nested(inner) => default_value_for_kind(&inner.kind),
+        TypeKind::Nested(inner) => default_value_for_kind(&inner.kind, budget)?,
+    })
+}
+
+/// The flags a bitmask value has set, named, `|`-separated in declaration
+/// order -- or `None` when this is not a bitmask, or when a bit is set that
+/// the type does not declare.
+///
+/// A bitmask value is a SET of bits, not one literal: `urgent|stale` equals
+/// no single flag's mask, so looking it up as an enum literal refused the
+/// commonest value a bitmask member can carry, and the whole sample fell
+/// back to opaque bytes. A bit the type does not declare belongs to a wider
+/// writer and is left to the member's try-construct policy, as an unknown
+/// enum literal is.
+fn bitmask_flag_names(e: &crate::dynamic::EnumDescriptor, value: i64) -> Option<String> {
+    if !e.is_bitmask {
+        return None;
     }
+    // The holder is unsigned (DDS-XTypes v1.3 Table 40), so the top bit of a
+    // 64-bit bitmask is a bit like any other, not a sign.
+    let bits = value as u64;
+    let declared = e
+        .variants
+        .iter()
+        .fold(0u64, |acc, variant| acc | variant.value as u64);
+    if bits & !declared != 0 {
+        return None;
+    }
+    let mut names = String::new();
+    for variant in &e.variants {
+        let mask = variant.value as u64;
+        if mask != 0 && bits & mask == mask {
+            if !names.is_empty() {
+                names.push('|');
+            }
+            names.push_str(&variant.name);
+        }
+    }
+    Some(names)
 }
 
 /// Select the union case matching `disc` and its wire member id.
@@ -492,7 +600,11 @@ impl CdrEncoder {
                     self.buffer.extend(&count.to_le_bytes());
                     // Write elements
                     for elem in vec {
-                        self.encode_value(elem, &seq.element_type.kind)?;
+                        // From the element's own descriptor, so an appendable
+                        // or mutable element keeps its framing. Through
+                        // `.kind` alone every element encoded as FINAL, which
+                        // a conformant peer cannot read back.
+                        self.encode_value_ext(elem, &seq.element_type)?;
                     }
                     if let Some(pos) = dheader_pos {
                         let body_len =
@@ -530,7 +642,7 @@ impl CdrEncoder {
                     };
                     let body_start = self.buffer.len();
                     for elem in vec {
-                        self.encode_value(elem, &arr.element_type.kind)?;
+                        self.encode_value_ext(elem, &arr.element_type)?;
                     }
                     if let Some(pos) = dheader_pos {
                         let body_len =
@@ -1151,6 +1263,20 @@ struct CdrDecoder<'a> {
     /// whose key bound exceeds the reader's matches, so this is where a
     /// longer key is refused.
     in_key: bool,
+    /// Values this sample may still produce. See [`value_budget`].
+    budget: usize,
+    /// Offset no read may pass: the end of the innermost DHEADER currently
+    /// open, or the end of the buffer when none is.
+    ///
+    /// A DHEADER is a byte extent, so whatever follows it belongs to the next
+    /// member. Bounding the body is therefore not a convenience, it is what
+    /// the extent means. It cannot be done by re-basing `buffer` onto a
+    /// sub-slice, the way one member of a mutable struct is decoded: CDR
+    /// alignment is relative to the start of the message, so a sub-slice
+    /// whose start is not 8-aligned shifts every alignment inside the body.
+    /// A read limit keeps the alignment origin and still refuses to read
+    /// past the end.
+    limit: usize,
 }
 
 impl<'a> CdrDecoder<'a> {
@@ -1160,6 +1286,112 @@ impl<'a> CdrDecoder<'a> {
             offset: 0,
             version,
             in_key: false,
+            budget: value_budget(buffer.len()),
+            limit: buffer.len(),
+        }
+    }
+
+    /// A decoder over one member's sub-slice, carrying this sample's
+    /// remaining budget.
+    ///
+    /// The budget belongs to the sample, not to the slice: handing each
+    /// sub-decoder a fresh one would let a mutable struct with many members
+    /// multiply the total work by its member count. Callers write the
+    /// sub-decoder's remaining budget back, which [`Self::with_sub`] does
+    /// so that no caller has to remember to.
+    fn sub_decoder(&self, slice: &'a [u8]) -> CdrDecoder<'a> {
+        CdrDecoder {
+            buffer: slice,
+            offset: 0,
+            version: self.version,
+            in_key: self.in_key,
+            budget: self.budget,
+            limit: slice.len(),
+        }
+    }
+
+    /// Decode something from a member's sub-slice, budget in and out.
+    ///
+    /// The two halves are one operation on purpose. Handing out a
+    /// sub-decoder and trusting each caller to write its budget back is a
+    /// contract that gets forgotten: one of four call sites did forget it,
+    /// and that single omission let every union branch restart from the full
+    /// budget, which is the whole invariant gone. Here it cannot be skipped.
+    fn with_sub<T>(
+        &mut self,
+        slice: &'a [u8],
+        decode: impl FnOnce(&mut CdrDecoder<'a>) -> Result<T, DynamicCdrError>,
+    ) -> Result<T, DynamicCdrError> {
+        let mut sub = self.sub_decoder(slice);
+        let decoded = decode(&mut sub);
+        // Reclaimed whether or not it succeeded: the work was spent either way.
+        self.budget = sub.budget;
+        decoded
+    }
+
+    /// Charge one value against the sample's budget.
+    ///
+    /// Called on every value decoded, skipped or defaulted, so the total work
+    /// stays bounded by the payload even where no bytes are being consumed.
+    fn spend_value(&mut self) -> Result<(), DynamicCdrError> {
+        let Some(left) = self.budget.checked_sub(1) else {
+            return Err(DynamicCdrError::InvalidData(format!(
+                "sample declares more values than its {} bytes can describe",
+                self.buffer.len()
+            )));
+        };
+        self.budget = left;
+        Ok(())
+    }
+
+    /// Read a 4-byte DHEADER and return the absolute offset its body ends at.
+    ///
+    /// An extent reaching past the enclosing one is refused here rather than
+    /// at the end of the body, so a nested header cannot widen what its
+    /// parent declared.
+    fn read_dheader(&mut self) -> Result<usize, DynamicCdrError> {
+        self.align(4);
+        let hdr = self.read_bytes(4)?;
+        let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let end = self.offset.saturating_add(body_len);
+        if end > self.limit {
+            return Err(DynamicCdrError::BufferTooSmall {
+                need: end,
+                have: self.limit,
+            });
+        }
+        Ok(end)
+    }
+
+    /// Decode one container's body with every read bounded by `end`.
+    ///
+    /// The restore is part of the operation for the same reason the budget's
+    /// write-back is: a bound the caller has to remember to lift is one a
+    /// caller eventually forgets, and a limit left in place would then refuse
+    /// the rest of a well-formed sample. The error path restores too, so a
+    /// refusal reports against the real buffer.
+    fn within_dheader<T>(
+        &mut self,
+        end: usize,
+        body: impl FnOnce(&mut Self) -> Result<T, DynamicCdrError>,
+    ) -> Result<T, DynamicCdrError> {
+        let outer = self.limit;
+        self.limit = end.min(outer);
+        let decoded = body(self);
+        self.limit = outer;
+        decoded
+    }
+
+    /// Move the cursor to a container's declared end, for forward
+    /// compatibility with a writer that appended bytes this reader skipped.
+    ///
+    /// Forward only: the body's reads are bounded by `end`, so the cursor
+    /// cannot be past it, and an unconditional assignment would be a rewind
+    /// if it ever were -- the same bytes would then decode a second time as
+    /// the next member.
+    fn snap_to(&mut self, end: usize) {
+        if self.offset < end {
+            self.offset = end;
         }
     }
 
@@ -1204,11 +1436,11 @@ impl<'a> CdrDecoder<'a> {
     }
 
     fn remaining(&self) -> usize {
-        self.buffer.len().saturating_sub(self.offset)
+        self.limit.saturating_sub(self.offset)
     }
 
     fn align(&mut self, alignment: usize) {
-        self.offset = (self.offset + alignment - 1) & !(alignment - 1);
+        self.offset = self.offset.saturating_add(alignment - 1) & !(alignment - 1);
     }
 
     /// Alignment for a primitive of `natural` size under the active CDR
@@ -1280,7 +1512,7 @@ impl<'a> CdrDecoder<'a> {
     }
 
     fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], DynamicCdrError> {
-        if self.offset + count > self.buffer.len() {
+        if self.offset.saturating_add(count) > self.limit {
             return Err(DynamicCdrError::BufferTooSmall {
                 need: count,
                 have: self.remaining(),
@@ -1301,13 +1533,49 @@ impl<'a> CdrDecoder<'a> {
     /// framing based on `ext`; for nested types, reads the extensibility from
     /// the descriptor.
     fn decode_value_ext(&mut self, desc: &TypeDescriptor) -> Result<DynamicValue, DynamicCdrError> {
+        self.decode_value_ext_with_policy(desc, TryConstructKind::UseDefault)
+    }
+
+    /// `decode_value_ext`, with the try-construct policy to apply when THIS value
+    /// is the thing that cannot be constructed.
+    ///
+    /// The policy reaches scalar-shaped values only. A struct or union is not
+    /// constructed "with a policy": it fails when one of its own members fails,
+    /// and each member carries its own policy, so those branches are unchanged.
+    fn decode_value_ext_with_policy(
+        &mut self,
+        desc: &TypeDescriptor,
+        policy: TryConstructKind,
+    ) -> Result<DynamicValue, DynamicCdrError> {
         let ext = desc.extensibility;
         match &desc.kind {
             TypeKind::Struct(fields) => self.decode_struct(fields, ext, desc.autoid_hash),
             TypeKind::Union(u) => self.decode_union(u, ext),
-            TypeKind::Nested(inner) => self.decode_value_ext(inner),
-            other => self.decode_value(other),
+            TypeKind::Nested(inner) => self.decode_value_ext_with_policy(inner, policy),
+            other => self.decode_value_with_policy(other, policy),
         }
+    }
+
+    /// Decode one element of a collection.
+    ///
+    /// DDS-XTypes v1.3 clause 7.2.2.7, Table 11: an array or sequence declares the
+    /// try-construct behaviour of its element, and absent that annotation the
+    /// behaviour is DISCARD -- failure to construct an element propagates to the
+    /// collection containing it. Decoding elements with USE_DEFAULT instead, as
+    /// this decoder did, replaces a value the writer did send with a local default
+    /// and reports success: an enum outside the reader's type read as the reader's
+    /// first variant, so a critical state arrives as a nominal one.
+    ///
+    /// The element's DECLARED policy is not carried yet: `CollectionElementFlag`
+    /// from the wire type is not represented in `SequenceDescriptor` /
+    /// `ArrayDescriptor`, and adding a public field to either is an API decision
+    /// of its own. Until then the spec default is what applies, which is the safe
+    /// direction: refuse rather than invent.
+    fn decode_collection_element(
+        &mut self,
+        element_type: &TypeDescriptor,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        self.decode_value_ext_with_policy(element_type, TryConstructKind::Discard)
     }
 
     /// Decode a struct, applying the framing indicated by `ext` and the
@@ -1357,10 +1625,10 @@ impl<'a> CdrDecoder<'a> {
                         // so a nested appendable mid-stream never triggers
                         // it. A mid-member truncation still surfaces as
                         // BufferTooSmall from the member decode below.
-                        if self.offset >= self.buffer.len() {
+                        if self.offset >= self.limit {
                             map.insert(
                                 field.name.clone(),
-                                default_value_for_kind(&field.type_desc.kind),
+                                default_value_for_kind(&field.type_desc.kind, &mut self.budget)?,
                             );
                             continue;
                         }
@@ -1371,39 +1639,35 @@ impl<'a> CdrDecoder<'a> {
                 }
 
                 // XCDR2: read DHEADER, a 4-byte LE u32 = body byte count
-                // after the header.
-                self.align(4);
-                let hdr_bytes = self.read_bytes(4)?;
-                let body_len =
-                    u32::from_le_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]])
-                        as usize;
-                let body_start = self.offset;
-
-                for field in fields {
-                    // Stop early if the buffer is exhausted within the DHEADER range
-                    // (e.g., publisher used an older type with fewer members).
-                    if self.offset >= body_start + body_len {
-                        break;
+                // after the header, which also bounds every read inside it.
+                let body_end = self.read_dheader()?;
+                self.within_dheader(body_end, |me| {
+                    for field in fields {
+                        // The body is exhausted: the writer's type had fewer
+                        // trailing members. They take their default value,
+                        // exactly as the XCDR1 path above does -- leaving them
+                        // absent instead would make the same truncated sample
+                        // decode to two different values depending on the CDR
+                        // version it arrived in.
+                        if me.offset >= body_end {
+                            map.insert(
+                                field.name.clone(),
+                                default_value_for_kind(&field.type_desc.kind, &mut me.budget)?,
+                            );
+                            continue;
+                        }
+                        // For struct-typed fields (non-Nested) propagate the field's
+                        // own extensibility so that an APPENDABLE/MUTABLE nested struct
+                        // is decoded with its version-appropriate framing rather than
+                        // raw Final.
+                        let value = me.decode_member(field)?;
+                        map.insert(field.name.clone(), value);
                     }
-                    // For struct-typed fields (non-Nested) propagate the field's
-                    // own extensibility so that an APPENDABLE/MUTABLE nested struct
-                    // is decoded with its version-appropriate framing rather than
-                    // raw Final.
-                    let value = self.decode_member(field)?;
-                    map.insert(field.name.clone(), value);
-                }
+                    Ok(())
+                })?;
 
                 // Skip any trailing bytes the sender appended (forward compat).
-                let body_end = body_start + body_len;
-                if self.offset < body_end {
-                    if body_end > self.buffer.len() {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: body_end,
-                            have: self.buffer.len(),
-                        });
-                    }
-                    self.offset = body_end;
-                }
+                self.snap_to(body_end);
             }
 
             Extensibility::Mutable => {
@@ -1430,65 +1694,42 @@ impl<'a> CdrDecoder<'a> {
                 // EMHEADER list; there is no sentinel. 0x8000_0000 is a legal
                 // EMHEADER1 (M=1, LC=0, member id 0: a 1-byte key at id 0)
                 // and 0x3FFF_FFFF one too (LC=3, member id 0x0FFF_FFFF).
-                let body_end: Option<usize> = {
-                    self.align(4);
-                    let hdr = self.read_bytes(4)?;
-                    let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    Some(self.offset.saturating_add(body_len))
-                };
-
-                loop {
-                    self.align(4);
-                    if let Some(end) = body_end {
-                        if self.offset + 4 > end {
+                let body_end = self.read_dheader()?;
+                self.within_dheader(body_end, |me| {
+                    loop {
+                        me.align(4);
+                        if me.offset.saturating_add(4) > body_end {
                             break;
                         }
-                    }
-                    if self.offset + 4 > self.buffer.len() {
-                        break;
-                    }
-                    let entry = self.read_emheader_member()?;
-                    match id_map.get(&entry.id) {
-                        Some(field_idx) => {
-                            let field = &fields[*field_idx];
-                            // All members are decoded via a sub-slice decoder
-                            // so that internal alignment is relative to the
-                            // start of the member blob (offset 0), not to the
-                            // enclosing buffer. This matches the encode path
-                            // where each member is serialised in a fresh
-                            // CdrEncoder.
-                            let member_slice = &self.buffer[entry.start..entry.end];
-                            let mut sub = CdrDecoder {
-                                buffer: member_slice,
-                                offset: 0,
-                                version: self.version,
-                                in_key: self.in_key,
-                            };
-                            let value = sub.decode_member(field)?;
-                            map.insert(field.name.clone(), value);
+                        let entry = me.read_emheader_member()?;
+                        match id_map.get(&entry.id) {
+                            Some(field_idx) => {
+                                let field = &fields[*field_idx];
+                                // All members are decoded via a sub-slice decoder
+                                // so that internal alignment is relative to the
+                                // start of the member blob (offset 0), not to the
+                                // enclosing buffer. This matches the encode path
+                                // where each member is serialised in a fresh
+                                // CdrEncoder.
+                                let member_slice = &me.buffer[entry.start..entry.end];
+                                let value =
+                                    me.with_sub(member_slice, |sub| sub.decode_member(field))?;
+                                map.insert(field.name.clone(), value);
+                            }
+                            None if entry.must_understand => {
+                                return Err(refuse_unknown_must_understand(Some(entry.id)));
+                            }
+                            // Unknown member without M: skipped.
+                            None => {}
                         }
-                        None if entry.must_understand => {
-                            return Err(refuse_unknown_must_understand(Some(entry.id)));
-                        }
-                        // Unknown member without M: skipped.
-                        None => {}
+                        me.offset = entry.end;
                     }
-                    self.offset = entry.end;
-                }
+                    Ok(())
+                })?;
 
                 // Forward compat: skip any trailing bytes within the DHEADER
                 // range that the loop did not consume.
-                if let Some(end) = body_end {
-                    if self.offset < end {
-                        if end > self.buffer.len() {
-                            return Err(DynamicCdrError::BufferTooSmall {
-                                need: end,
-                                have: self.buffer.len(),
-                            });
-                        }
-                        self.offset = end;
-                    }
-                }
+                self.snap_to(body_end);
             }
         }
 
@@ -1522,10 +1763,10 @@ impl<'a> CdrDecoder<'a> {
 
             let value_start = self.offset;
             let end = value_start.saturating_add(value_len);
-            if end > self.buffer.len() {
+            if end > self.limit {
                 return Err(DynamicCdrError::BufferTooSmall {
                     need: end,
-                    have: self.buffer.len(),
+                    have: self.limit,
                 });
             }
 
@@ -1535,13 +1776,7 @@ impl<'a> CdrDecoder<'a> {
                 // to the member start, which is always 4-aligned in the main
                 // stream (matches the encoder's temp-buffer serialization).
                 let member_slice = &self.buffer[value_start..end];
-                let mut sub = CdrDecoder {
-                    buffer: member_slice,
-                    offset: 0,
-                    version: self.version,
-                    in_key: self.in_key,
-                };
-                let value = sub.decode_member(field)?;
+                let value = self.with_sub(member_slice, |sub| sub.decode_member(field))?;
                 map.insert(field.name.clone(), value);
             } else if must_understand {
                 return Err(refuse_unknown_must_understand(member_id));
@@ -1580,21 +1815,11 @@ impl<'a> CdrDecoder<'a> {
                     return self.decode_union_body(u, None);
                 }
                 // XCDR2: DHEADER bounds the body.
-                self.align(4);
-                let hdr = self.read_bytes(4)?;
-                let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                let body_end = self.offset.saturating_add(body_len);
-                if body_end > self.buffer.len() {
-                    return Err(DynamicCdrError::BufferTooSmall {
-                        need: body_end,
-                        have: self.buffer.len(),
-                    });
-                }
-                let value = self.decode_union_body(u, Some(body_end))?;
+                let body_end = self.read_dheader()?;
+                let value =
+                    self.within_dheader(body_end, |me| me.decode_union_body(u, Some(body_end)))?;
                 // Forward compat: skip trailing bytes a wider writer appended.
-                if self.offset < body_end {
-                    self.offset = body_end;
-                }
+                self.snap_to(body_end);
                 Ok(value)
             }
             Extensibility::Mutable => {
@@ -1633,7 +1858,10 @@ impl<'a> CdrDecoder<'a> {
                     return Ok(DynamicValue::Union(
                         disc,
                         case.name.clone(),
-                        Box::new(default_value_for_kind(&case.type_desc.kind)),
+                        Box::new(default_value_for_kind(
+                            &case.type_desc.kind,
+                            &mut self.budget,
+                        )?),
                     ));
                 }
             }
@@ -1674,10 +1902,10 @@ impl<'a> CdrDecoder<'a> {
             };
             let start = self.offset;
             let end = start.saturating_add(value_len);
-            if end > self.buffer.len() {
+            if end > self.limit {
                 return Err(DynamicCdrError::BufferTooSmall {
                     need: end,
-                    have: self.buffer.len(),
+                    have: self.limit,
                 });
             }
             // A parameter that names no member (implementation extension,
@@ -1740,10 +1968,10 @@ impl<'a> CdrDecoder<'a> {
             crate::core::ser::pl_cdr2::emheader_member_extent(lc, header_end, |_| nextint);
 
         let end = start.saturating_add(byte_count);
-        if end > self.buffer.len() {
+        if end > self.limit {
             return Err(DynamicCdrError::BufferTooSmall {
                 need: end,
-                have: self.buffer.len(),
+                have: self.limit,
             });
         }
         Ok(MutableMemberEntry {
@@ -1761,37 +1989,28 @@ impl<'a> CdrDecoder<'a> {
     fn collect_emheader_member_entries(
         &mut self,
     ) -> Result<Vec<MutableMemberEntry>, DynamicCdrError> {
-        self.align(4);
-        let hdr = self.read_bytes(4)?;
-        let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        let body_end = self.offset.saturating_add(body_len);
-        if body_end > self.buffer.len() {
-            return Err(DynamicCdrError::BufferTooSmall {
-                need: body_end,
-                have: self.buffer.len(),
-            });
-        }
-
-        let mut entries = Vec::new();
-        loop {
-            self.align(4);
-            if self.offset + 4 > body_end {
-                break;
+        let body_end = self.read_dheader()?;
+        let entries = self.within_dheader(body_end, |me| {
+            let mut entries = Vec::new();
+            loop {
+                me.align(4);
+                if me.offset.saturating_add(4) > body_end {
+                    break;
+                }
+                // NO sentinel check here: the DHEADER alone bounds an XCDR2
+                // parameter list, and 0x8000_0000 is EXACTLY the discriminator
+                // EMHEADER of a mutable union with a 1-byte discriminator
+                // (M=1, LC=0, member id 0), as encode_union_mutable_xcdr2
+                // writes it.
+                let entry = me.read_emheader_member()?;
+                me.offset = entry.end;
+                entries.push(entry);
             }
-            // NO sentinel check here: the DHEADER alone bounds an XCDR2
-            // parameter list, and 0x8000_0000 is EXACTLY the discriminator
-            // EMHEADER of a mutable union with a 1-byte discriminator
-            // (M=1, LC=0, member id 0), as encode_union_mutable_xcdr2
-            // writes it.
-            let entry = self.read_emheader_member()?;
-            self.offset = entry.end;
-            entries.push(entry);
-        }
+            Ok(entries)
+        })?;
 
         // Snap to the DHEADER boundary (trailing unknown bytes are legal).
-        if self.offset < body_end {
-            self.offset = body_end;
-        }
+        self.snap_to(body_end);
         Ok(entries)
     }
 
@@ -1822,47 +2041,51 @@ impl<'a> CdrDecoder<'a> {
         let disc_entry = entries.iter().find(|e| e.id == 0).ok_or_else(|| {
             DynamicCdrError::InvalidData("mutable union missing discriminator (member id 0)".into())
         })?;
-        let mut sub = CdrDecoder {
-            buffer: &self.buffer[disc_entry.start..disc_entry.end],
-            offset: 0,
-            version: self.version,
-            in_key: self.in_key,
-        };
-        let disc_value = sub.decode_discriminator(u)?;
+        let disc_slice = &self.buffer[disc_entry.start..disc_entry.end];
+        let disc_value = self.with_sub(disc_slice, |sub| sub.decode_discriminator(u))?;
         let disc = dv_to_discriminator_i64(&disc_value);
 
         match union_select_case(u, disc)? {
-            Some((case, wire_id)) => {
-                match entries.iter().find(|e| e.id == wire_id) {
-                    Some(branch) => {
-                        // Sub-slice decoder: alignment inside the member is
-                        // relative to the member start (matches the
-                        // encoder's fresh-buffer serialization).
-                        let mut sub = CdrDecoder {
-                            buffer: &self.buffer[branch.start..branch.end],
-                            offset: 0,
-                            version: self.version,
-                            in_key: self.in_key,
-                        };
-                        let inner =
-                            sub.decode_value_with_policy(&case.type_desc.kind, case.try_construct)?;
-                        Ok(DynamicValue::Union(
-                            disc,
-                            case.name.clone(),
-                            Box::new(inner),
-                        ))
-                    }
-                    None => Ok(DynamicValue::Union(
-                        disc,
-                        case.name.clone(),
-                        Box::new(default_value_for_kind(&case.type_desc.kind)),
-                    )),
-                }
-            }
+            Some((case, wire_id)) => self.decode_union_branch(entries, case, wire_id, disc),
             None => Ok(DynamicValue::Union(
                 disc,
                 String::new(),
                 Box::new(DynamicValue::Null),
+            )),
+        }
+    }
+
+    /// Decode the selected branch of a mutable union, or fall back to the
+    /// case's default value when its entry is absent.
+    fn decode_union_branch(
+        &mut self,
+        entries: &[MutableMemberEntry],
+        case: &crate::dynamic::UnionCase,
+        wire_id: u32,
+        disc: i64,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        match entries.iter().find(|e| e.id == wire_id) {
+            Some(branch) => {
+                // Sub-slice decoder: alignment inside the member is
+                // relative to the member start (matches the
+                // encoder's fresh-buffer serialization).
+                let branch_slice = &self.buffer[branch.start..branch.end];
+                let inner = self.with_sub(branch_slice, |sub| {
+                    sub.decode_value_with_policy(&case.type_desc.kind, case.try_construct)
+                })?;
+                Ok(DynamicValue::Union(
+                    disc,
+                    case.name.clone(),
+                    Box::new(inner),
+                ))
+            }
+            None => Ok(DynamicValue::Union(
+                disc,
+                case.name.clone(),
+                Box::new(default_value_for_kind(
+                    &case.type_desc.kind,
+                    &mut self.budget,
+                )?),
             )),
         }
     }
@@ -1895,175 +2118,245 @@ impl<'a> CdrDecoder<'a> {
                 self.decode_struct(fields, Extensibility::Final, false)
             }
             TypeKind::Sequence(seq) => {
-                // XCDR2 delimited collections: consume the DHEADER and use it
-                // to bound the body (robust skip for Trim/UseDefault).
+                // XCDR2 delimited collections: consume the DHEADER, bound the
+                // body by it, and snap to its end once the body is decoded.
                 let body_end: Option<usize> = if self.version == CdrVersion::Xcdr2
                     && collection_element_needs_dheader(&seq.element_type.kind)
                 {
-                    self.align(4);
-                    let hdr = self.read_bytes(4)?;
-                    let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    let end = self.offset.saturating_add(body_len);
-                    if end > self.buffer.len() {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: end,
-                            have: self.buffer.len(),
-                        });
-                    }
-                    Some(end)
+                    Some(self.read_dheader()?)
                 } else {
                     None
                 };
-
-                self.align(4);
-                let bytes = self.read_bytes(4)?;
-                let wire_len =
-                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-
-                // A primitive element consumes at least its value width (or
-                // the four-byte length for a string). Check the wire payload
-                // before reserving storage from an untrusted element count.
-                if let TypeKind::Primitive(element) = &seq.element_type.kind {
-                    let minimum = element.size().unwrap_or(4);
-                    let available = body_end
-                        .unwrap_or(self.buffer.len())
-                        .saturating_sub(self.offset);
-                    if wire_len > available / minimum {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: wire_len.saturating_mul(minimum),
-                            have: available,
-                        });
+                let value = match body_end {
+                    Some(end) => {
+                        self.within_dheader(end, |me| me.decode_sequence_body(seq, policy, true))?
                     }
-                }
-
-                // Enforce the local bound when one is present.
-                let effective_len = if let Some(max) = seq.max_length {
-                    if wire_len > max {
-                        match policy {
-                            TryConstructKind::Discard => {
-                                return Err(DynamicCdrError::InvalidData(format!(
-                                    "sequence length {} exceeds bound {} (tryConstruct=discard)",
-                                    wire_len, max
-                                )));
-                            }
-                            TryConstructKind::Trim => {
-                                // Read and keep only `max` elements; skip the rest.
-                                let mut vec = Vec::with_capacity(max);
-                                for _ in 0..max {
-                                    vec.push(self.decode_value(&seq.element_type.kind)?);
-                                }
-                                // Skip remaining elements that exceed the bound.
-                                match body_end {
-                                    Some(end) => self.offset = end,
-                                    None => {
-                                        for _ in max..wire_len {
-                                            self.skip_value(&seq.element_type.kind)?;
-                                        }
-                                    }
-                                }
-                                return Ok(DynamicValue::Sequence(vec));
-                            }
-                            TryConstructKind::UseDefault => {
-                                // Skip all incoming elements; return empty sequence.
-                                match body_end {
-                                    Some(end) => self.offset = end,
-                                    None => {
-                                        for _ in 0..wire_len {
-                                            self.skip_value(&seq.element_type.kind)?;
-                                        }
-                                    }
-                                }
-                                return Ok(DynamicValue::Sequence(Vec::new()));
-                            }
-                        }
-                    }
-                    wire_len
-                } else {
-                    wire_len
+                    None => self.decode_sequence_body(seq, policy, false)?,
                 };
-
-                let mut vec = Vec::with_capacity(effective_len);
-                for _ in 0..effective_len {
-                    vec.push(self.decode_value(&seq.element_type.kind)?);
-                }
-                // Forward compat: snap past any trailing bytes within the
-                // DHEADER range the loop did not consume.
                 if let Some(end) = body_end {
-                    if self.offset < end {
-                        self.offset = end;
-                    }
+                    self.snap_to(end);
                 }
-                Ok(DynamicValue::Sequence(vec))
+                Ok(value)
             }
             TypeKind::Array(arr) => {
                 let body_end: Option<usize> = if self.version == CdrVersion::Xcdr2
                     && collection_element_needs_dheader(&arr.element_type.kind)
                 {
-                    self.align(4);
-                    let hdr = self.read_bytes(4)?;
-                    let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    let end = self.offset.saturating_add(body_len);
-                    if end > self.buffer.len() {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: end,
-                            have: self.buffer.len(),
-                        });
-                    }
-                    Some(end)
+                    Some(self.read_dheader()?)
                 } else {
                     None
                 };
-                let mut vec = Vec::with_capacity(arr.length);
-                for _ in 0..arr.length {
-                    vec.push(self.decode_value(&arr.element_type.kind)?);
-                }
-                if let Some(end) = body_end {
-                    if self.offset < end {
-                        self.offset = end;
-                    }
-                }
-                Ok(DynamicValue::Array(vec))
-            }
-            TypeKind::Enum(e) => {
-                // The holder type (see the encoder): a 32-bit word reads
-                // unsigned as it always has; an 8 or 16-bit enum holder is
-                // signed (Int8/Int16), a bitmask holder unsigned.
-                let width = e.holder_size();
-                self.align(self.prim_align(width));
-                let bytes = self.read_bytes(width)?;
-                let val = match width {
-                    1 if e.is_bitmask => i64::from(bytes[0]),
-                    1 => i64::from(i8::from_le_bytes([bytes[0]])),
-                    2 if e.is_bitmask => i64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-                    2 => i64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
-                    8 => i64::from_le_bytes([
-                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-                        bytes[7],
-                    ]),
-                    _ => i64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                let value = match body_end {
+                    Some(end) => self.within_dheader(end, |me| me.decode_array_body(arr))?,
+                    None => self.decode_array_body(arr)?,
                 };
-                if let Some(variant) = e.variant_by_value(val) {
-                    Ok(DynamicValue::Enum(val, variant.name.clone()))
-                } else {
-                    // Incoming enum value is not present in the local type.
-                    // Apply try_construct policy.
-                    match policy {
-                        TryConstructKind::Discard => Err(DynamicCdrError::InvalidData(format!(
-                            "enum value {} not in local type (tryConstruct=discard)",
-                            val
-                        ))),
-                        TryConstructKind::Trim | TryConstructKind::UseDefault => {
-                            // Return the default literal variant (the one with
-                            // defaultLiteral="true", or the first variant).
-                            let (dv, dn) = e
-                                .default_variant()
-                                .map(|v| (v.value, v.name.clone()))
-                                .unwrap_or((0, String::new()));
-                            Ok(DynamicValue::Enum(dv, dn))
+                if let Some(end) = body_end {
+                    self.snap_to(end);
+                }
+                Ok(value)
+            }
+            other => self.decode_value_scalar(other, policy),
+        }
+    }
+
+    /// Decode a sequence's body: the element count, then that many elements.
+    ///
+    /// Reads are already bounded by the caller when `delimited` is set, so the
+    /// skips here move the cursor to the end of what reads are allowed rather
+    /// than walking each element a second time.
+    fn decode_sequence_body(
+        &mut self,
+        seq: &crate::dynamic::SequenceDescriptor,
+        policy: TryConstructKind,
+        delimited: bool,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        self.align(4);
+        let bytes = self.read_bytes(4)?;
+        let wire_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+
+        // What the elements are allowed to read: the DHEADER's end when the
+        // collection is delimited, the rest of the payload otherwise. Both
+        // are already the decoder's read limit.
+        let available = self.remaining();
+
+        // A primitive element consumes at least its value width (or
+        // the four-byte length for a string). Check the wire payload
+        // before reserving storage from an untrusted element count.
+        if let TypeKind::Primitive(element) = &seq.element_type.kind {
+            let minimum = element.size().unwrap_or(4);
+            if wire_len > available / minimum {
+                return Err(DynamicCdrError::BufferTooSmall {
+                    need: wire_len.saturating_mul(minimum),
+                    have: available,
+                });
+            }
+        }
+
+        // Enforce the local bound when one is present.
+        let effective_len = if let Some(max) = seq.max_length {
+            if wire_len > max {
+                match policy {
+                    TryConstructKind::Discard => {
+                        return Err(DynamicCdrError::InvalidData(format!(
+                            "sequence length {} exceeds bound {} (tryConstruct=discard)",
+                            wire_len, max
+                        )));
+                    }
+                    TryConstructKind::Trim => {
+                        // Read and keep only `max` elements; skip the rest.
+                        let mut vec = Vec::with_capacity(reserve_elements(max, available));
+                        for _ in 0..max {
+                            let before = self.offset;
+                            let element = self.decode_collection_element(&seq.element_type)?;
+                            // An element that read nothing cannot be bounded by the
+                            // payload it did not touch, so those are what the budget
+                            // counts. Every element of a collection has the same
+                            // type, so this settles on the first one.
+                            if self.offset == before {
+                                self.spend_value()?;
+                            }
+                            vec.push(element);
                         }
+                        self.skip_remaining_elements(seq, delimited, wire_len - max)?;
+                        return Ok(DynamicValue::Sequence(vec));
+                    }
+                    TryConstructKind::UseDefault => {
+                        // Skip all incoming elements; return empty sequence.
+                        self.skip_remaining_elements(seq, delimited, wire_len)?;
+                        return Ok(DynamicValue::Sequence(Vec::new()));
                     }
                 }
             }
+            wire_len
+        } else {
+            wire_len
+        };
+
+        let mut vec = Vec::with_capacity(reserve_elements(effective_len, available));
+        for _ in 0..effective_len {
+            let before = self.offset;
+            let element = self.decode_collection_element(&seq.element_type)?;
+            // An element that read nothing cannot be bounded by the
+            // payload it did not touch, so those are what the budget
+            // counts. Every element of a collection has the same
+            // type, so this settles on the first one.
+            if self.offset == before {
+                self.spend_value()?;
+            }
+            vec.push(element);
+        }
+        Ok(DynamicValue::Sequence(vec))
+    }
+
+    /// Discard `count` elements a bound keeps out of the decoded value.
+    ///
+    /// A delimited collection states its byte extent, so the cursor goes
+    /// straight to the end of what the caller allows it to read; without a
+    /// DHEADER each element has to be walked to learn its width.
+    fn skip_remaining_elements(
+        &mut self,
+        seq: &crate::dynamic::SequenceDescriptor,
+        delimited: bool,
+        count: usize,
+    ) -> Result<(), DynamicCdrError> {
+        if delimited {
+            self.snap_to(self.limit);
+            return Ok(());
+        }
+        for _ in 0..count {
+            let before = self.offset;
+            self.skip_value_ext(&seq.element_type)?;
+            if self.offset == before {
+                self.spend_value()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a fixed array's elements, as many as the local type declares.
+    fn decode_array_body(
+        &mut self,
+        arr: &crate::dynamic::ArrayDescriptor,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        let available = self.remaining();
+        let mut vec = Vec::with_capacity(reserve_elements(arr.length, available));
+        for _ in 0..arr.length {
+            let before = self.offset;
+            let element = self.decode_collection_element(&arr.element_type)?;
+            // An element that read nothing cannot be bounded by the
+            // payload it did not touch, so those are what the budget
+            // counts. Every element of a collection has the same
+            // type, so this settles on the first one.
+            if self.offset == before {
+                self.spend_value()?;
+            }
+            vec.push(element);
+        }
+        Ok(DynamicValue::Array(vec))
+    }
+
+    /// Decode an enum (or bitmask) value, applying `policy` when the incoming
+    /// value is not present in the local type.
+    fn decode_enum_value(
+        &mut self,
+        e: &crate::dynamic::EnumDescriptor,
+        policy: TryConstructKind,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        // The holder type (see the encoder): a 32-bit word reads
+        // unsigned as it always has; an 8 or 16-bit enum holder is
+        // signed (Int8/Int16), a bitmask holder unsigned.
+        let width = e.holder_size();
+        self.align(self.prim_align(width));
+        let bytes = self.read_bytes(width)?;
+        let val = match width {
+            1 if e.is_bitmask => i64::from(bytes[0]),
+            1 => i64::from(i8::from_le_bytes([bytes[0]])),
+            2 if e.is_bitmask => i64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+            2 => i64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+            8 => i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            _ => i64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        };
+        if let Some(names) = bitmask_flag_names(e, val) {
+            Ok(DynamicValue::Enum(val, names))
+        } else if let Some(variant) = e.variant_by_value(val) {
+            Ok(DynamicValue::Enum(val, variant.name.clone()))
+        } else {
+            // Incoming enum value is not present in the local type.
+            // Apply try_construct policy.
+            match policy {
+                TryConstructKind::Discard => Err(DynamicCdrError::InvalidData(format!(
+                    "enum value {} not in local type (tryConstruct=discard)",
+                    val
+                ))),
+                TryConstructKind::Trim | TryConstructKind::UseDefault => {
+                    // Return the default literal variant (the one with
+                    // defaultLiteral="true", or the first variant).
+                    let (dv, dn) = e
+                        .default_variant()
+                        .map(|v| (v.value, v.name.clone()))
+                        .unwrap_or((0, String::new()));
+                    Ok(DynamicValue::Enum(dv, dn))
+                }
+            }
+        }
+    }
+
+    /// Decode everything that is not a struct or a collection.
+    fn decode_value_scalar(
+        &mut self,
+        kind: &TypeKind,
+        policy: TryConstructKind,
+    ) -> Result<DynamicValue, DynamicCdrError> {
+        match kind {
+            TypeKind::Primitive(_)
+            | TypeKind::Struct(_)
+            | TypeKind::Sequence(_)
+            | TypeKind::Array(_) => {
+                unreachable!("decode_value_with_policy handles these before delegating")
+            }
+            TypeKind::Enum(e) => self.decode_enum_value(e, policy),
             TypeKind::Union(u) => {
                 // No extensibility context here (bare TypeKind without a
                 // TypeDescriptor): keep the historical FINAL framing so the
@@ -2308,6 +2601,25 @@ impl<'a> CdrDecoder<'a> {
     /// Skip a value of the given type without storing it.
     ///
     /// Used when discarding excess sequence elements during Trim processing.
+    /// Skip one value from its descriptor, so an element's own framing is
+    /// honoured.
+    ///
+    /// [`Self::skip_value`] assumes FINAL for a struct, which silently
+    /// misaligns the cursor past an appendable or mutable element -- the same
+    /// defect the decode path had, and just as quiet. For the shapes whose
+    /// framing depends on extensibility this decodes and discards rather than
+    /// deriving the framing a second time: a separate skip implementation
+    /// would be one more thing to keep in step with the decoder, and this one
+    /// cannot drift from it.
+    fn skip_value_ext(&mut self, desc: &TypeDescriptor) -> Result<(), DynamicCdrError> {
+        match &desc.kind {
+            TypeKind::Struct(_) | TypeKind::Union(_) | TypeKind::Nested(_) => {
+                self.decode_value_ext(desc).map(|_| ())
+            }
+            other => self.skip_value(other),
+        }
+    }
+
     fn skip_value(&mut self, kind: &TypeKind) -> Result<(), DynamicCdrError> {
         match kind {
             TypeKind::Primitive(p) => self.skip_primitive(*p),
@@ -2323,23 +2635,19 @@ impl<'a> CdrDecoder<'a> {
                 if self.version == CdrVersion::Xcdr2
                     && collection_element_needs_dheader(&seq.element_type.kind)
                 {
-                    self.align(4);
-                    let hdr = self.read_bytes(4)?;
-                    let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    if self.offset + body_len > self.buffer.len() {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: self.offset + body_len,
-                            have: self.buffer.len(),
-                        });
-                    }
-                    self.offset += body_len;
+                    let end = self.read_dheader()?;
+                    self.offset = end;
                     return Ok(());
                 }
                 self.align(4);
                 let bytes = self.read_bytes(4)?;
                 let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
                 for _ in 0..len {
-                    self.skip_value(&seq.element_type.kind)?;
+                    let before = self.offset;
+                    self.skip_value_ext(&seq.element_type)?;
+                    if self.offset == before {
+                        self.spend_value()?;
+                    }
                 }
                 Ok(())
             }
@@ -2347,20 +2655,16 @@ impl<'a> CdrDecoder<'a> {
                 if self.version == CdrVersion::Xcdr2
                     && collection_element_needs_dheader(&arr.element_type.kind)
                 {
-                    self.align(4);
-                    let hdr = self.read_bytes(4)?;
-                    let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                    if self.offset + body_len > self.buffer.len() {
-                        return Err(DynamicCdrError::BufferTooSmall {
-                            need: self.offset + body_len,
-                            have: self.buffer.len(),
-                        });
-                    }
-                    self.offset += body_len;
+                    let end = self.read_dheader()?;
+                    self.offset = end;
                     return Ok(());
                 }
                 for _ in 0..arr.length {
-                    self.skip_value(&arr.element_type.kind)?;
+                    let before = self.offset;
+                    self.skip_value_ext(&arr.element_type)?;
+                    if self.offset == before {
+                        self.spend_value()?;
+                    }
                 }
                 Ok(())
             }
@@ -2395,34 +2699,16 @@ impl<'a> CdrDecoder<'a> {
                         if self.version == CdrVersion::Xcdr1 {
                             return self.skip_value(&inner.kind);
                         }
-                        self.align(4);
-                        let hdr = self.read_bytes(4)?;
-                        let body_len =
-                            u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                        if self.offset + body_len > self.buffer.len() {
-                            return Err(DynamicCdrError::BufferTooSmall {
-                                need: self.offset + body_len,
-                                have: self.buffer.len(),
-                            });
-                        }
-                        self.offset += body_len;
+                        let end = self.read_dheader()?;
+                        self.offset = end;
                         Ok(())
                     }
                     Extensibility::Mutable => {
                         if self.version == CdrVersion::Xcdr2 {
                             // XCDR2 mutable is delimited: the DHEADER gives the
                             // exact body size, skip it wholesale.
-                            self.align(4);
-                            let hdr = self.read_bytes(4)?;
-                            let body_len =
-                                u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                            if self.offset + body_len > self.buffer.len() {
-                                return Err(DynamicCdrError::BufferTooSmall {
-                                    need: self.offset + body_len,
-                                    have: self.buffer.len(),
-                                });
-                            }
-                            self.offset += body_len;
+                            let end = self.read_dheader()?;
+                            self.offset = end;
                             return Ok(());
                         }
                         // XCDR1 PL_CDR: walk parameter headers to
@@ -2432,10 +2718,10 @@ impl<'a> CdrDecoder<'a> {
                             self.read_plcdr1_header()?
                         {
                             let end = self.offset.saturating_add(skip_len);
-                            if end > self.buffer.len() {
+                            if end > self.limit {
                                 return Err(DynamicCdrError::BufferTooSmall {
                                     need: end,
-                                    have: self.buffer.len(),
+                                    have: self.limit,
                                 });
                             }
                             self.offset = end;
@@ -2510,6 +2796,678 @@ fn truncate_str_to_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bitmask value is a SET of bits. Looking one up as an enum literal
+    /// matched only a value equal to exactly one flag's mask, so the
+    /// commonest value a bitmask member carries -- two flags at once --
+    /// decoded as "not in local type" and, under the default DISCARD policy,
+    /// took the whole sample to opaque bytes with it.
+    #[test]
+    fn a_bitmask_decodes_every_combination_of_the_flags_it_declares() {
+        use crate::dynamic::{EnumDescriptor, EnumVariant};
+        let flags = EnumDescriptor::new_bitmask(vec![
+            EnumVariant::new("urgent", 1),
+            EnumVariant::new("stale", 2),
+            EnumVariant::new("top", 1i64 << 63),
+        ])
+        .with_underlying(PrimitiveKind::U64);
+
+        assert_eq!(bitmask_flag_names(&flags, 0).as_deref(), Some(""));
+        assert_eq!(bitmask_flag_names(&flags, 1).as_deref(), Some("urgent"));
+        assert_eq!(
+            bitmask_flag_names(&flags, 3).as_deref(),
+            Some("urgent|stale"),
+            "two flags at once is the ordinary case"
+        );
+        // The holder is unsigned, so the top bit is a bit like any other.
+        assert_eq!(
+            bitmask_flag_names(&flags, 1i64 << 63).as_deref(),
+            Some("top")
+        );
+        assert_eq!(
+            bitmask_flag_names(&flags, (1i64 << 63) | 1).as_deref(),
+            Some("urgent|top")
+        );
+        // A bit no flag declares belongs to a wider writer, and is left to
+        // the member's try-construct policy exactly as an unknown enum
+        // literal is -- it is not quietly dropped.
+        assert_eq!(bitmask_flag_names(&flags, 4), None);
+        // A plain enum is never read this way: its value IS one literal.
+        let mode = EnumDescriptor::new(vec![EnumVariant::new("idle", 0)]);
+        assert_eq!(bitmask_flag_names(&mode, 0), None);
+    }
+
+    /// A non-primitive element has no fixed width to check the wire against,
+    /// so the announced element count alone used to size the allocation. A
+    /// four-byte length of `0xFFFF_FFFF` therefore asked for one dynamic
+    /// value per claimed element -- hundreds of gigabytes -- before a single
+    /// byte was read. The reservation is now bounded by the payload that is
+    /// actually there, and the hostile count fails where it should: on the
+    /// first element the buffer cannot supply.
+    ///
+    /// The clamp itself is asserted directly. Running the unclamped form to
+    /// watch it fail would mean attempting that allocation on a shared
+    /// machine, so that half is argued from the code, not executed.
+    #[test]
+    fn a_hostile_element_count_is_not_reserved_for() {
+        assert_eq!(reserve_elements(0xFFFF_FFFF, 2), 2);
+        assert_eq!(reserve_elements(3, 4096), 3);
+
+        let inner = Arc::new(
+            TypeDescriptor::struct_type(
+                "Inner",
+                vec![FieldDescriptor::new(
+                    "x",
+                    Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32)),
+                )],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        let descriptor = Arc::new(
+            TypeDescriptor::struct_type(
+                "Outer",
+                vec![FieldDescriptor::new(
+                    "items",
+                    Arc::new(TypeDescriptor::new(
+                        "sequence<Inner>",
+                        TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(inner)),
+                    )),
+                )],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        // A length claiming 4 294 967 295 elements over two bytes of body.
+        let wire = [0xff, 0xff, 0xff, 0xff, 1, 2];
+        assert!(matches!(
+            decode_dynamic_with_version(&wire, &descriptor, CdrVersion::Xcdr1),
+            Err(DynamicCdrError::BufferTooSmall { .. })
+        ));
+    }
+
+    /// An appendable element keeps its own framing, on both sides.
+    ///
+    /// In XCDR2 an appendable struct is DHEADER-delimited. Decoding a
+    /// collection element through its `TypeKind` alone loses that, because
+    /// the bare `TypeKind::Struct` arm assumes FINAL: the element's DHEADER
+    /// is then read as its first member, every following member shifts, and
+    /// the enclosing struct's trailing member comes out wrong. Nothing
+    /// errors -- the numbers are simply false, which is the worst outcome.
+    ///
+    /// The bytes are written out by hand rather than round-tripped, because
+    /// the encoder had the same defect: a round trip would have agreed with
+    /// itself and proved nothing.
+    #[test]
+    fn an_appendable_collection_element_keeps_its_dheader_in_xcdr2() {
+        let u32_type = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let point = Arc::new(
+            TypeDescriptor::struct_type(
+                "Point",
+                vec![
+                    FieldDescriptor::new("x", u32_type()),
+                    FieldDescriptor::new("y", u32_type()),
+                ],
+            )
+            .with_extensibility(Extensibility::Appendable),
+        );
+        let track = Arc::new(
+            TypeDescriptor::struct_type(
+                "Track",
+                vec![
+                    FieldDescriptor::new(
+                        "points",
+                        Arc::new(TypeDescriptor::new(
+                            "sequence<Point>",
+                            TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(
+                                point,
+                            )),
+                        )),
+                    ),
+                    FieldDescriptor::new("tail", u32_type()),
+                ],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+
+        // XCDR2 by hand: the collection is delimited (its element is not
+        // primitive), then the element count, then each point as its own
+        // DHEADER + x + y, then the enclosing struct's trailing member.
+        let mut body = 2u32.to_le_bytes().to_vec();
+        for (x, y) in [(1u32, 2u32), (3, 4)] {
+            body.extend_from_slice(&8u32.to_le_bytes());
+            body.extend_from_slice(&x.to_le_bytes());
+            body.extend_from_slice(&y.to_le_bytes());
+        }
+        let mut wire = (body.len() as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let decoded = decode_dynamic_with_version(&wire, &track, CdrVersion::Xcdr2)
+            .expect("the sample is well formed");
+        let DynamicValue::Struct(fields) = decoded.value() else {
+            panic!("Track is a struct");
+        };
+        let DynamicValue::Sequence(points) = &fields["points"] else {
+            panic!("points is a sequence");
+        };
+        assert_eq!(points.len(), 2);
+        for (element, (want_x, want_y)) in points.iter().zip([(1u32, 2u32), (3, 4)]) {
+            let DynamicValue::Struct(p) = element else {
+                panic!("each element is a struct");
+            };
+            assert_eq!(
+                p["x"],
+                DynamicValue::U32(want_x),
+                "x read at a wrong offset"
+            );
+            assert_eq!(
+                p["y"],
+                DynamicValue::U32(want_y),
+                "y read at a wrong offset"
+            );
+        }
+        // Not the discriminating assertion: the collection's own DHEADER
+        // snaps the cursor to the body end, which puts `tail` back where it
+        // belongs even when the elements were read at the wrong width. It is
+        // here to pin that snapping, not to prove the element framing -- the
+        // `x` / `y` checks above and the re-encode below do that.
+        assert_eq!(fields["tail"], DynamicValue::U32(0xDEAD_BEEF));
+
+        let reencoded =
+            encode_dynamic_with_version(&decoded, CdrVersion::Xcdr2).expect("re-encode");
+        assert_eq!(
+            reencoded, wire,
+            "the encoder must frame each element the way the wire does"
+        );
+    }
+
+    /// Skipping the elements a bound keeps out leaves the cursor where the
+    /// next member starts, for an element whose framing is not Final.
+    ///
+    /// Without a DHEADER to jump to there is no shortcut: each discarded
+    /// element has to be walked, and a walk that assumed Final framing would
+    /// mis-measure a mutable element and read the trailing member from the
+    /// wrong place. The wire here is produced by the encoder from a writer
+    /// whose bound is wider, which is the situation that reaches this path,
+    /// rather than written out by hand.
+    #[test]
+    fn a_trimmed_sequence_of_mutable_elements_is_skipped_element_by_element() {
+        let u32_type = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let item = Arc::new(
+            TypeDescriptor::struct_type("Item", vec![FieldDescriptor::new("v", u32_type())])
+                .with_extensibility(Extensibility::Mutable),
+        );
+        let holder = |max: Option<usize>| {
+            Arc::new(
+                TypeDescriptor::struct_type(
+                    "Holder",
+                    vec![
+                        FieldDescriptor::new(
+                            "items",
+                            Arc::new(TypeDescriptor::new(
+                                "sequence<Item>",
+                                TypeKind::Sequence(crate::dynamic::SequenceDescriptor {
+                                    element_type: item.clone(),
+                                    max_length: max,
+                                }),
+                            )),
+                        )
+                        .with_try_construct(TryConstructKind::Trim),
+                        FieldDescriptor::new("tail", u32_type()),
+                    ],
+                )
+                .with_extensibility(Extensibility::Final),
+            )
+        };
+
+        let sent = DynamicValue::Struct(std::collections::HashMap::from([
+            (
+                "items".to_string(),
+                DynamicValue::Sequence(vec![
+                    DynamicValue::Struct(std::collections::HashMap::from([(
+                        "v".to_string(),
+                        DynamicValue::U32(11),
+                    )])),
+                    DynamicValue::Struct(std::collections::HashMap::from([(
+                        "v".to_string(),
+                        DynamicValue::U32(22),
+                    )])),
+                ]),
+            ),
+            ("tail".to_string(), DynamicValue::U32(0xABCD)),
+        ]));
+
+        // XCDR1: a mutable element is a PL_CDR parameter list, so nothing in
+        // the collection announces its byte extent.
+        let writer = crate::dynamic::DynamicData::from_value(&holder(None), sent).expect("sample");
+        let wire = encode_dynamic_with_version(&writer, CdrVersion::Xcdr1).expect("encode");
+
+        let decoded = decode_dynamic_with_version(&wire, &holder(Some(1)), CdrVersion::Xcdr1)
+            .expect("a wider writer is trimmed, not refused");
+        let DynamicValue::Struct(fields) = decoded.value() else {
+            panic!("Holder is a struct");
+        };
+        let DynamicValue::Sequence(items) = &fields["items"] else {
+            panic!("items is a sequence");
+        };
+        assert_eq!(items.len(), 1, "the bound keeps one element");
+        assert_eq!(
+            fields["tail"],
+            DynamicValue::U32(0xABCD),
+            "the skipped element left the cursor somewhere else"
+        );
+    }
+
+    /// A truncated appendable sample decodes to the same value in both CDR
+    /// versions.
+    ///
+    /// Widening is the point of APPENDABLE: a writer whose type had fewer
+    /// trailing members is a legal peer, and the members it never wrote take
+    /// their default value. XCDR1 has no DHEADER and runs out of buffer, XCDR2
+    /// learns the same thing from the body length -- so the version the sample
+    /// travelled in cannot change the value a reader hands up.
+    #[test]
+    fn a_truncated_appendable_defaults_its_missing_members_in_both_versions() {
+        let u32_type = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let wide = Arc::new(
+            TypeDescriptor::struct_type(
+                "Wide",
+                vec![
+                    FieldDescriptor::new("a", u32_type()),
+                    FieldDescriptor::new("b", u32_type()),
+                    FieldDescriptor::new("c", u32_type()),
+                ],
+            )
+            .with_extensibility(Extensibility::Appendable),
+        );
+
+        // A writer whose type stopped at `b`.
+        let mut body = 7u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&8u32.to_le_bytes());
+        let mut delimited = (body.len() as u32).to_le_bytes().to_vec();
+        delimited.extend_from_slice(&body);
+
+        for (wire, version) in [(body, CdrVersion::Xcdr1), (delimited, CdrVersion::Xcdr2)] {
+            let decoded = decode_dynamic_with_version(&wire, &wide, version)
+                .expect("a narrower writer is a legal peer");
+            let DynamicValue::Struct(fields) = decoded.value() else {
+                panic!("Wide is a struct");
+            };
+            assert_eq!(fields["a"], DynamicValue::U32(7));
+            assert_eq!(fields["b"], DynamicValue::U32(8));
+            assert_eq!(
+                fields.get("c"),
+                Some(&DynamicValue::U32(0)),
+                "a member the writer never sent takes its default, it does not vanish"
+            );
+        }
+    }
+
+    /// A collection element reads inside its collection's DHEADER, never past
+    /// it.
+    ///
+    /// The DHEADER is the collection's byte extent, so what follows it belongs
+    /// to the next member. An element that keeps reading past that boundary
+    /// consumes the next member's bytes, and the snap at the end of the loop
+    /// only moves the cursor forward, so nothing puts it back. Five
+    /// little-endian words below: the collection claims four body bytes (the
+    /// count alone, no room for any element), yet announces one element whose
+    /// framing and member both sit outside that extent. A conformant peer
+    /// stops at the declared end.
+    #[test]
+    fn an_element_cannot_read_past_its_collections_dheader() {
+        let u32_type = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let point = Arc::new(
+            TypeDescriptor::struct_type("Point", vec![FieldDescriptor::new("x", u32_type())])
+                .with_extensibility(Extensibility::Appendable),
+        );
+        let root = Arc::new(
+            TypeDescriptor::struct_type(
+                "Root",
+                vec![
+                    FieldDescriptor::new(
+                        "points",
+                        Arc::new(TypeDescriptor::new(
+                            "sequence<Point>",
+                            TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(
+                                point,
+                            )),
+                        )),
+                    ),
+                    FieldDescriptor::new("tail", u32_type()),
+                ],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+
+        // DHEADER=4 (the body is the count and nothing else), count=1, then
+        // DHEADER=4 and x=7 for an element that does not fit, then tail=99.
+        let wire: Vec<u8> = [4u32, 1, 4, 7, 99]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        match decode_dynamic_with_version(&wire, &root, CdrVersion::Xcdr2) {
+            Err(DynamicCdrError::BufferTooSmall { .. }) => {}
+            Err(other) => panic!("refused, but not for reading out of bounds: {}", other),
+            Ok(sample) => {
+                let DynamicValue::Struct(fields) = sample.value() else {
+                    panic!("Root is a struct");
+                };
+                panic!(
+                    "an element read past the collection's declared end: points={:?}, tail={:?}",
+                    fields["points"], fields["tail"]
+                );
+            }
+        }
+    }
+
+    /// Trimming a collection never moves the cursor backwards.
+    ///
+    /// `Trim` jumps the cursor to the collection's declared end to skip the
+    /// elements past the bound, which is only correct while the elements it
+    /// kept stayed inside that end. An element that read further turns the
+    /// jump into a rewind, and the bytes in between are then decoded a second
+    /// time as the next member -- plausible wrong numbers, no error. Same
+    /// words as the test above, with a count of two against a bound of one so
+    /// that the sample goes through the trimming path.
+    #[test]
+    fn trimming_a_collection_cannot_move_the_cursor_backwards() {
+        let u32_type = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let point = Arc::new(
+            TypeDescriptor::struct_type("Point", vec![FieldDescriptor::new("x", u32_type())])
+                .with_extensibility(Extensibility::Appendable),
+        );
+        let root = Arc::new(
+            TypeDescriptor::struct_type(
+                "Root",
+                vec![
+                    FieldDescriptor::new(
+                        "points",
+                        Arc::new(TypeDescriptor::new(
+                            "sequence<Point, 1>",
+                            TypeKind::Sequence(crate::dynamic::SequenceDescriptor {
+                                element_type: point,
+                                max_length: Some(1),
+                            }),
+                        )),
+                    )
+                    .with_try_construct(TryConstructKind::Trim),
+                    FieldDescriptor::new("tail", u32_type()),
+                ],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+
+        let wire: Vec<u8> = [4u32, 2, 4, 7, 99]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        match decode_dynamic_with_version(&wire, &root, CdrVersion::Xcdr2) {
+            Err(DynamicCdrError::BufferTooSmall { .. }) => {}
+            Err(other) => panic!("refused, but not for reading out of bounds: {}", other),
+            Ok(sample) => {
+                let DynamicValue::Struct(fields) = sample.value() else {
+                    panic!("Root is a struct");
+                };
+                panic!(
+                    "the trim jumped the cursor backwards and re-read bytes: tail={:?}",
+                    fields["tail"]
+                );
+            }
+        }
+    }
+
+    /// A collection of zero-width elements is bounded by the sample's value
+    /// budget, not by a rule about the bytes that remain.
+    ///
+    /// A struct with no members consumes nothing, and the layout walk accepts
+    /// such a struct, so the announced count alone would drive the loop:
+    /// clamping the reservation bounds the allocation, never the iterations.
+    /// Counting the bytes left does not work either -- a legitimate empty
+    /// element at the very end of a buffer has none -- so the bound is one
+    /// budget for the whole sample.
+    #[test]
+    fn a_zero_width_element_cannot_be_asked_for_more_times_than_the_payload_allows() {
+        let empty = Arc::new(
+            TypeDescriptor::struct_type("Empty", vec![]).with_extensibility(Extensibility::Final),
+        );
+        let grid = |length: usize| {
+            Arc::new(
+                TypeDescriptor::struct_type(
+                    "Grid",
+                    vec![FieldDescriptor::new(
+                        "cells",
+                        Arc::new(TypeDescriptor::new(
+                            "Empty[]",
+                            TypeKind::Array(crate::dynamic::ArrayDescriptor::new(
+                                empty.clone(),
+                                length,
+                            )),
+                        )),
+                    )],
+                )
+                .with_extensibility(Extensibility::Final),
+            )
+        };
+        // Four bytes of payload cannot hold a million elements of anything.
+        assert!(matches!(
+            decode_dynamic_with_version(&[1, 2, 3, 4], &grid(1_000_000), CdrVersion::Xcdr1),
+            Err(DynamicCdrError::InvalidData(_))
+        ));
+        // Well under the budget, so they still decode. The threshold is
+        // the budget, not the byte count: a few thousand would pass too.
+        let decoded = decode_dynamic_with_version(&[1, 2, 3, 4], &grid(3), CdrVersion::Xcdr1)
+            .expect("a count the payload can hold stays allowed");
+        let DynamicValue::Struct(fields) = decoded.value() else {
+            panic!("Grid decodes to a struct");
+        };
+        let DynamicValue::Array(cells) = &fields["cells"] else {
+            panic!("cells decodes to an array");
+        };
+        assert_eq!(cells.len(), 3);
+    }
+
+    /// Samples a conformant peer may send, which an earlier budget refused.
+    ///
+    /// Charging every decoded value, instead of only the ones that read
+    /// nothing, made the bound depend on the *shape* of the type rather than
+    /// on the payload: nested wrappers multiplied the count while consuming
+    /// the same bytes. All three of these were computed as refusals under
+    /// that model, and refusing a well-formed sample is a worse defect than
+    /// the one the budget is there to prevent.
+    #[test]
+    fn wrapped_and_defaulted_samples_are_not_refused_by_the_budget() {
+        let u8t = || Arc::new(TypeDescriptor::primitive("u8", PrimitiveKind::U8));
+        let u32t = || Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32));
+        let final_struct = |name: &str, fields: Vec<FieldDescriptor>| {
+            Arc::new(
+                TypeDescriptor::struct_type(name, fields).with_extensibility(Extensibility::Final),
+            )
+        };
+
+        // (a) 5000 elements, each a wrapper around a wrapper around one byte:
+        // 15 002 values, but still only 5000 bytes.
+        let inner = final_struct("A", vec![FieldDescriptor::new("v", u8t())]);
+        let mid = final_struct("B", vec![FieldDescriptor::new("a", inner)]);
+        let root = final_struct(
+            "Root",
+            vec![FieldDescriptor::new(
+                "items",
+                Arc::new(TypeDescriptor::new(
+                    "B[5000]",
+                    TypeKind::Array(crate::dynamic::ArrayDescriptor::new(mid, 5000)),
+                )),
+            )],
+        );
+        assert!(
+            decode_dynamic_with_version(&vec![7u8; 5000], &root, CdrVersion::Xcdr1).is_ok(),
+            "5000 wrapped bytes consume 5000 bytes: the shape must not decide"
+        );
+
+        // (b) A sequence of 5000 empty structs: its length word is the payload.
+        let empty = final_struct("Empty", vec![]);
+        let holder = final_struct(
+            "Holder",
+            vec![FieldDescriptor::new(
+                "items",
+                Arc::new(TypeDescriptor::new(
+                    "sequence<Empty>",
+                    TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(
+                        empty.clone(),
+                    )),
+                )),
+            )],
+        );
+        assert!(
+            decode_dynamic_with_version(&5000u32.to_le_bytes(), &holder, CdrVersion::Xcdr1).is_ok(),
+            "a sequence of empty structs is well formed at any length"
+        );
+
+        // (c) XCDR1 appendable widening: the trailing array takes its default,
+        // which is exactly what `default_value_for_kind` exists for.
+        let widened = Arc::new(
+            TypeDescriptor::struct_type(
+                "Widened",
+                vec![
+                    FieldDescriptor::new("id", u32t()),
+                    FieldDescriptor::new(
+                        "samples",
+                        Arc::new(TypeDescriptor::new(
+                            "f32[4105]",
+                            TypeKind::Array(crate::dynamic::ArrayDescriptor::new(
+                                Arc::new(TypeDescriptor::primitive("f32", PrimitiveKind::F32)),
+                                4105,
+                            )),
+                        )),
+                    ),
+                ],
+            )
+            .with_extensibility(Extensibility::Appendable),
+        );
+        assert!(
+            decode_dynamic_with_version(&1u32.to_le_bytes(), &widened, CdrVersion::Xcdr1).is_ok(),
+            "a truncated appendable sample defaults its trailing array"
+        );
+
+        // And the protection still holds where a declaration stands in for a
+        // payload that was never sent.
+        let huge = final_struct(
+            "Huge",
+            vec![FieldDescriptor::new(
+                "items",
+                Arc::new(TypeDescriptor::new(
+                    "Empty[]",
+                    TypeKind::Array(crate::dynamic::ArrayDescriptor::new(empty, 1_000_000)),
+                )),
+            )],
+        );
+        assert!(
+            decode_dynamic_with_version(&[], &huge, CdrVersion::Xcdr1).is_err(),
+            "a million zero-width elements out of an empty payload is refused"
+        );
+    }
+
+    /// A sub-slice decode hands back the budget it did not use.
+    ///
+    /// The budget belongs to the sample, not to the slice. One of four call
+    /// sites used to forget to write it back, and that single omission let
+    /// every union branch restart from the full budget -- the invariant gone
+    /// for the one shape that nests arbitrarily. It is reclaimed on the error
+    /// path too, because the work was spent either way.
+    #[test]
+    fn a_sub_slice_decode_returns_its_unused_budget() {
+        let buffer = [0u8; 16];
+        let mut decoder = CdrDecoder::new(&buffer, CdrVersion::Xcdr1);
+
+        let before = decoder.budget;
+        decoder
+            .with_sub(&buffer, |sub| {
+                sub.spend_value()?;
+                sub.spend_value()
+            })
+            .expect("two values fit");
+        assert_eq!(
+            decoder.budget,
+            before - 2,
+            "what the sub-decoder spent must count against the sample"
+        );
+
+        let failed = decoder.with_sub(&buffer, |sub| {
+            sub.budget = 1;
+            sub.spend_value()?;
+            sub.spend_value()
+        });
+        assert!(failed.is_err(), "an exhausted budget refuses");
+        assert_eq!(
+            decoder.budget, 0,
+            "an exhausted sub-decoder must not leave the parent rich"
+        );
+    }
+
+    /// A legitimate collection of zero-width elements still decodes.
+    ///
+    /// This is why the bound is a budget and not "the count must fit in the
+    /// bytes that remain": a sequence of empty structs at the very end of a
+    /// buffer has no bytes remaining at all, and is perfectly well formed.
+    /// An earlier attempt refused exactly this.
+    #[test]
+    fn a_sequence_of_empty_structs_at_the_end_of_the_buffer_is_accepted() {
+        let empty = Arc::new(
+            TypeDescriptor::struct_type("Empty", vec![]).with_extensibility(Extensibility::Final),
+        );
+        let holder = Arc::new(
+            TypeDescriptor::struct_type(
+                "Holder",
+                vec![FieldDescriptor::new(
+                    "items",
+                    Arc::new(TypeDescriptor::new(
+                        "sequence<Empty>",
+                        TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(empty)),
+                    )),
+                )],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        // Three elements, each of them zero bytes wide: the length word is
+        // the whole payload.
+        let wire = 3u32.to_le_bytes();
+        let decoded = decode_dynamic_with_version(&wire, &holder, CdrVersion::Xcdr1)
+            .expect("a sequence of empty structs is well formed");
+        let DynamicValue::Struct(fields) = decoded.value() else {
+            panic!("Holder is a struct");
+        };
+        let DynamicValue::Sequence(items) = &fields["items"] else {
+            panic!("items is a sequence");
+        };
+        assert_eq!(items.len(), 3);
+    }
+
+    /// An array's element count comes from the peer's announced type rather
+    /// than the wire, so it needs the same treatment: nothing is reserved
+    /// for a length the payload cannot possibly hold.
+    #[test]
+    fn an_oversized_array_length_is_not_reserved_for() {
+        let descriptor = Arc::new(
+            TypeDescriptor::struct_type(
+                "Grid",
+                vec![FieldDescriptor::new(
+                    "cells",
+                    Arc::new(TypeDescriptor::new(
+                        "u32[]",
+                        TypeKind::Array(crate::dynamic::ArrayDescriptor::new(
+                            Arc::new(TypeDescriptor::primitive("u32", PrimitiveKind::U32)),
+                            0xFFFF_FFFF,
+                        )),
+                    )),
+                )],
+            )
+            .with_extensibility(Extensibility::Final),
+        );
+        assert!(
+            decode_dynamic_with_version(&[1, 2, 3, 4], &descriptor, CdrVersion::Xcdr1).is_err()
+        );
+    }
 
     #[test]
     fn primitive_sequence_count_cannot_exceed_wire_payload() {
@@ -4154,5 +5112,193 @@ mod tests {
         let wire = [2u8, 0, 0, 0, 7, 0, 0, 0];
         assert!(decode_dynamic(&wire, &union(true)).is_err());
         assert!(decode_dynamic(&wire, &union(false)).is_ok());
+    }
+
+    /// An element the reader cannot construct refuses the sample instead of
+    /// being replaced by a default.
+    ///
+    /// DDS-XTypes v1.3 clause 7.2.2.7, Table 11: an array or sequence declares
+    /// the try-construct behaviour of its element, and absent that annotation
+    /// the behaviour is DISCARD, whose definition is that failure to construct
+    /// an element propagates to the collection containing it. Substituting a
+    /// default is USE_DEFAULT, a different policy the writer never asked for,
+    /// and it hands up a sequence that looks complete while one of its values
+    /// was never sent: in a sequence of states, CRITICAL read as OK.
+    #[test]
+    fn an_element_the_reader_cannot_construct_refuses_the_sample() {
+        use crate::dynamic::{EnumDescriptor, EnumVariant};
+        let state = |variants: Vec<EnumVariant>| {
+            Arc::new(TypeDescriptor::new(
+                "State",
+                TypeKind::Enum(EnumDescriptor::new(variants)),
+            ))
+        };
+        let outer = |element: Arc<TypeDescriptor>| {
+            Arc::new(
+                TypeDescriptor::struct_type(
+                    "Outer",
+                    vec![FieldDescriptor::new(
+                        "items",
+                        Arc::new(TypeDescriptor::new(
+                            "sequence<State>",
+                            TypeKind::Sequence(crate::dynamic::SequenceDescriptor::unbounded(
+                                element,
+                            )),
+                        )),
+                    )],
+                )
+                .with_extensibility(Extensibility::Final),
+            )
+        };
+        // The writer's type knows CRITICAL = 2; the reader's type stops at WARN.
+        let writer = outer(state(vec![
+            EnumVariant::new("OK", 0),
+            EnumVariant::new("WARN", 1),
+            EnumVariant::new("CRITICAL", 2),
+        ]));
+        let reader = outer(state(vec![
+            EnumVariant::new("OK", 0),
+            EnumVariant::new("WARN", 1),
+        ]));
+
+        // Wire produced by our own encoder, never hand-written bytes.
+        let sent = DynamicValue::Struct(std::collections::HashMap::from([(
+            "items".to_string(),
+            DynamicValue::Sequence(vec![DynamicValue::Enum(2, "CRITICAL".to_string())]),
+        )]));
+        let bytes = encode_dynamic(&DynamicData::from_value(&writer, sent).expect("writer sample"))
+            .expect("encode");
+
+        let decoded = decode_dynamic(&bytes, &reader);
+        let outcome = match decoded.as_ref() {
+            Err(e) => e.to_string(),
+            Ok(data) => format!(
+                "decoded instead of refusing, items = {:?}",
+                data.get_field("items")
+            ),
+        };
+        assert!(
+            decoded.is_err(),
+            "an element the reader cannot construct must refuse the sample, \
+             because a sequence element's try-construct defaults to DISCARD; got {outcome}"
+        );
+        // Name the cause, not just the failure: `is_err()` alone would also hold
+        // if the decoder refused for an unrelated reason, which would leave the
+        // defect in place behind a green test.
+        assert!(
+            outcome.contains("not in local type") && outcome.contains("discard"),
+            "refused, but not by the element's try-construct policy: {outcome}"
+        );
+
+        // The control half: the same wire against the writer's own type decodes,
+        // so the refusal above is about the value being unconstructible here and
+        // not about the bytes being unreadable.
+        let round = decode_dynamic(&bytes, &writer).expect("writer's own type decodes its wire");
+        assert_eq!(
+            round.get_field("items").expect("items"),
+            &DynamicValue::Sequence(vec![DynamicValue::Enum(2, "CRITICAL".to_string())]),
+            "the writer's own type must read back what it sent"
+        );
+    }
+
+    /// The same rule on an ARRAY element, and on an element a TRIMmed sequence
+    /// keeps -- the two remaining element decode sites.
+    ///
+    /// The trim case is the one worth pinning: the MEMBER's policy is TRIM, which
+    /// is about the collection's LENGTH exceeding the local bound (clause 7.2.2.7
+    /// says TRIM applies to that situation), while each element it keeps still has
+    /// its own policy, defaulting to DISCARD. The two must not be conflated: a
+    /// member allowed to drop surplus elements never authorised rewriting the
+    /// values of the ones it keeps.
+    #[test]
+    fn an_unconstructible_element_is_refused_in_an_array_and_in_a_trimmed_sequence() {
+        use crate::dynamic::{EnumDescriptor, EnumVariant};
+        let state = |variants: Vec<EnumVariant>| {
+            Arc::new(TypeDescriptor::new(
+                "State",
+                TypeKind::Enum(EnumDescriptor::new(variants)),
+            ))
+        };
+        let wide = || {
+            state(vec![
+                EnumVariant::new("OK", 0),
+                EnumVariant::new("WARN", 1),
+                EnumVariant::new("CRITICAL", 2),
+            ])
+        };
+        let narrow = || state(vec![EnumVariant::new("OK", 0), EnumVariant::new("WARN", 1)]);
+        let critical = || DynamicValue::Enum(2, "CRITICAL".to_string());
+        let outer = |field: FieldDescriptor| {
+            Arc::new(
+                TypeDescriptor::struct_type("Outer", vec![field])
+                    .with_extensibility(Extensibility::Final),
+            )
+        };
+        let mut refusals = Vec::new();
+
+        // (1) ARRAY element: two states, the second one unknown to the reader.
+        let array_of = |element: Arc<TypeDescriptor>| {
+            outer(FieldDescriptor::new(
+                "items",
+                Arc::new(TypeDescriptor::new(
+                    "State[2]",
+                    TypeKind::Array(crate::dynamic::ArrayDescriptor::new(element, 2)),
+                )),
+            ))
+        };
+        let sent = DynamicValue::Struct(std::collections::HashMap::from([(
+            "items".to_string(),
+            DynamicValue::Array(vec![DynamicValue::Enum(0, "OK".to_string()), critical()]),
+        )]));
+        let bytes = encode_dynamic(
+            &DynamicData::from_value(&array_of(wide()), sent).expect("array sample"),
+        )
+        .expect("encode array");
+        refusals.push(("array element", decode_dynamic(&bytes, &array_of(narrow()))));
+
+        // (2) TRIMmed sequence: the member may drop the surplus (bound 1, two sent),
+        // but the element it KEEPS is the unknown one, so the sample must still fail.
+        let seq_of = |element: Arc<TypeDescriptor>| {
+            outer(
+                FieldDescriptor::new(
+                    "items",
+                    Arc::new(TypeDescriptor::new(
+                        "sequence<State,1>",
+                        TypeKind::Sequence(crate::dynamic::SequenceDescriptor::bounded(element, 1)),
+                    )),
+                )
+                .with_try_construct(TryConstructKind::Trim),
+            )
+        };
+        let sent = DynamicValue::Struct(std::collections::HashMap::from([(
+            "items".to_string(),
+            DynamicValue::Sequence(vec![critical(), DynamicValue::Enum(0, "OK".to_string())]),
+        )]));
+        let bytes =
+            encode_dynamic(&DynamicData::from_value(&seq_of(wide()), sent).expect("seq sample"))
+                .expect("encode seq");
+        refusals.push((
+            "trimmed sequence element",
+            decode_dynamic(&bytes, &seq_of(narrow())),
+        ));
+
+        // Collect then assert once, so one run names every site that still decodes.
+        let bad: Vec<String> = refusals
+            .iter()
+            .filter_map(|(what, outcome)| match outcome {
+                Err(e) if e.to_string().contains("not in local type") => None,
+                Err(e) => Some(format!("{what}: refused for the wrong reason: {e}")),
+                Ok(d) => Some(format!(
+                    "{what}: decoded instead of refusing, items = {:?}",
+                    d.get_field("items")
+                )),
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "an element the reader cannot construct must refuse the sample at every \
+             collection decode site:\n  {}",
+            bad.join("\n  ")
+        );
     }
 }

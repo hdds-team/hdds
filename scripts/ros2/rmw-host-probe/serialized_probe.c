@@ -58,7 +58,7 @@ static int sub_mode(void) {
   const rosidl_message_type_support_t * ts = ROSIDL_TYPESUPPORT_INTERFACE__MESSAGE_SYMBOL_NAME(rosidl_typesupport_introspection_c, std_msgs, msg, String)();
   rmw_qos_profile_t q = qos();
   rmw_subscription_options_t so = rmw_get_default_subscription_options();
-  rmw_subscription_t * sub = rmw_create_subscription(e.node, ts, "rt_ack_topic", &q, &so);
+  rmw_subscription_t * sub = rmw_create_subscription(e.node, ts, "/rt_ack_topic", &q, &so);
   if (!sub) { printf("sub: %s\n", rmw_get_error_string().str); return 2; }
   printf("SUB READY\n"); fflush(stdout);
   int got = 0;
@@ -96,8 +96,8 @@ int main(int argc, char ** argv) {
   rmw_qos_profile_t q = qos();
   rmw_publisher_options_t po = rmw_get_default_publisher_options();
   rmw_subscription_options_t so = rmw_get_default_subscription_options();
-  rmw_publisher_t * pub = rmw_create_publisher(e.node, ts, "rt_local_topic", &q, &po);
-  rmw_subscription_t * sub = rmw_create_subscription(e.node, ts, "rt_local_topic", &q, &so);
+  rmw_publisher_t * pub = rmw_create_publisher(e.node, ts, "/rt_local_topic", &q, &po);
+  rmw_subscription_t * sub = rmw_create_subscription(e.node, ts, "/rt_local_topic", &q, &so);
   if (!pub || !sub) { printf("create pub/sub: %s\n", rmw_get_error_string().str); return 2; }
   for (int i = 0; i < 200; i++) { size_t n = 0; (void)!rmw_publisher_count_matched_subscriptions(pub, &n); if (n >= 1) break; msleep(50); }
 
@@ -148,8 +148,8 @@ int main(int argc, char ** argv) {
   es.buffer_length = 4;
   CHECK(rmw_deserialize(&es, ets, &em) == RMW_RET_OK, "deserialize header only");
   es.buffer_length = 5;
-  rmw_publisher_t * epub = rmw_create_publisher(e.node, ets, "rt_empty_topic", &q, &po);
-  rmw_subscription_t * esub = rmw_create_subscription(e.node, ets, "rt_empty_topic", &q, &so);
+  rmw_publisher_t * epub = rmw_create_publisher(e.node, ets, "/rt_empty_topic", &q, &po);
+  rmw_subscription_t * esub = rmw_create_subscription(e.node, ets, "/rt_empty_topic", &q, &so);
   CHECK(epub && esub, "empty pub/sub");
   for (int i = 0; i < 200; i++) { size_t n = 0; (void)!rmw_publisher_count_matched_subscriptions(epub, &n); if (n >= 1) break; msleep(50); }
   CHECK(rmw_publish_serialized_message(epub, &es, NULL) == RMW_RET_OK, "publish Empty header+1");
@@ -174,7 +174,7 @@ int main(int argc, char ** argv) {
   rmw_reset_error();
 
   /* F: remote reader that is stopped -> TIMEOUT, then OK once it runs */
-  rmw_publisher_t * apub = rmw_create_publisher(e.node, ts, "rt_ack_topic", &q, &po);
+  rmw_publisher_t * apub = rmw_create_publisher(e.node, ts, "/rt_ack_topic", &q, &po);
   CHECK(apub != NULL, "ack pub");
   pid_t child = fork();
   if (child == 0) { execl(argv[0], argv[0], "sub", (char *)NULL); _exit(99); }

@@ -267,3 +267,79 @@ fn multicast_can_be_turned_off_for_a_ros_node() {
         MulticastMode::Enabled
     );
 }
+
+/// `HDDS_SHM_DISABLE=1` is the switch a ROS 2 node uses to keep shared memory
+/// off. Tested through its pure half, as the multicast switch is, so no
+/// `set_var` races the other tests in the binary.
+#[test]
+fn shm_can_be_turned_off_for_a_ros_node() {
+    for off in ["1", "true", "TRUE", " yes ", "on", "disable", "disabled"] {
+        assert!(
+            resolve_shm_disabled(Some(off)),
+            "{off} must turn shared memory off"
+        );
+    }
+    for on in ["0", "false", "no", "off", ""] {
+        assert!(
+            !resolve_shm_disabled(Some(on)),
+            "{on} must leave shared memory on"
+        );
+    }
+    assert!(!resolve_shm_disabled(None));
+    // An unparseable value keeps the default rather than guessing.
+    assert!(!resolve_shm_disabled(Some("maybe")));
+}
+
+/// The switch has to reach the participant, not only the parser: a participant
+/// built through the shared-memory helper must carry the policy it asks for.
+#[test]
+fn the_shm_switch_reaches_the_participant() {
+    let off_domain = unique_domain();
+    let disabled = apply_shm_disable(
+        Participant::builder("rmw_shm_switch_off").domain_id(off_domain.id()),
+        true,
+    )
+    .build()
+    .expect("participant with shared memory disabled");
+    assert_eq!(disabled.shm_policy(), ShmPolicy::Disable);
+
+    let default_domain = unique_domain();
+    let untouched = apply_shm_disable(
+        Participant::builder("rmw_shm_switch_on").domain_id(default_domain.id()),
+        false,
+    )
+    .build()
+    .expect("participant with the switch off");
+    assert_eq!(untouched.shm_policy(), ShmPolicy::Prefer);
+}
+
+/// `HDDS_TRANSPORT=intra` is documented as "no sockets", so the participant
+/// the intra selection builds must carry the intra-process transport. Checked
+/// through the builder the selection uses, since the environment variable is
+/// not set from a test.
+#[test]
+fn the_intra_selection_builds_an_intra_process_participant() {
+    let domain = unique_domain();
+    let participant = intra_process_builder("rmw_intra_selection", domain.id())
+        .build()
+        .expect("intra-process participant");
+    assert_eq!(participant.transport_mode(), TransportMode::IntraProcess);
+}
+
+/// The rmw context's waitset and graph guard must work on an intra-process
+/// participant, not only on the UDP one the other tests use.
+#[test]
+fn an_rmw_context_runs_on_an_intra_process_participant() {
+    let domain = unique_domain();
+    let context = RmwContext::from_builder(intra_process_builder("rmw_intra_context", domain.id()))
+        .expect("context");
+    assert_eq!(
+        context.participant().transport_mode(),
+        TransportMode::IntraProcess
+    );
+
+    let guard_key = context.graph_guard_key();
+    context.graph_guard_condition().set_trigger_value(true);
+    let triggered = context.wait(Some(Duration::from_millis(20))).expect("wait");
+    assert_eq!(triggered, vec![guard_key]);
+}

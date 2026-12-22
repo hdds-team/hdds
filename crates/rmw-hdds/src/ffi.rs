@@ -8,7 +8,7 @@ use crate::{Context, Error, WaitArgs, WaitSet};
 use hdds::xtypes::builder::rosidl_message_type_support_t;
 use hdds_c::{
     hdds_rmw_context_for_each_user_locator, hdds_rmw_context_guid_prefix, HddsDataReader,
-    HddsDataWriter, HddsError, HddsGuardCondition, HddsQoS, HddsRmwQosProfile,
+    HddsDataWriter, HddsError, HddsGuardCondition, HddsQoS, HddsRmwQosProfile, HddsRosTypeHash,
 };
 use libc::c_char;
 use std::ffi::CStr;
@@ -478,17 +478,10 @@ pub unsafe extern "C" fn rmw_hdds_context_wait_readers_subset(
 
 /// Attaches a guard condition to the context's wait set.
 ///
-/// The four functions below exist because the C adapter cannot reach into
-/// `hdds-c` on its own. `rmw_hdds_context_t` is `{ ctx: Context }` and
-/// `Context` is `{ ptr: NonNull<HddsRmwContext> }`, so a
-/// `rmw_hdds_context_t*` is a pointer TO a pointer to the context - while
-/// `HddsRmwContext*` is `Box::into_raw(Box::new(Arc<ForeignRmwContext>))`,
-/// one level in. `(struct HddsRmwContext*)impl->context->native_ctx` in C was
-/// therefore off by exactly one indirection, and hdds-c then read the
-/// wrapper's pointer field AS the Arc. That is undefined behaviour that
-/// survives by luck: the demo nodes lived with it, and a plain rcl node
-/// segfaulted inside rmw_wait on the very first call
-/// (`hdds_rmw_context_shm_has_data`, observed on ROS 2 Humble).
+/// The functions below take the adapter's `rmw_hdds_context_t *`, not the
+/// `HddsRmwContext *` that `hdds-c` exports. `rmw_hdds_context_t` is
+/// `{ ctx: Context }` and `Context` is `{ ptr: NonNull<HddsRmwContext> }`, so
+/// the wrappers pass `ctx.as_ptr()` to `hdds-c`.
 ///
 /// # Safety
 ///
@@ -523,73 +516,6 @@ pub unsafe extern "C" fn rmw_hdds_context_detach_condition(
         return HddsError::HddsInvalidArgument;
     }
     hdds_c::hdds_rmw_context_detach_condition((*context).ctx.as_ptr(), key)
-}
-
-/// Non-blocking check for shared-memory data on a topic.
-///
-/// # Safety
-///
-/// `context` and `topic` must be valid, non-null pointers; `topic` must be a
-/// null-terminated C string.
-#[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_shm_has_data(
-    context: *mut rmw_hdds_context_t,
-    topic: *const c_char,
-) -> bool {
-    if context.is_null() {
-        return false;
-    }
-    hdds_c::hdds_rmw_context_shm_has_data((*context).ctx.as_ptr(), topic)
-}
-
-/// Consumes the next shared-memory message of `topic` longer than `max_len`
-/// without copying it (see `hdds_rmw_context_shm_skip_oversize`).
-///
-/// # Safety
-///
-/// `context` must be a valid, non-null pointer to a live context, `topic` a
-/// valid null-terminated C string, and `len_out` a valid, non-null pointer.
-#[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_shm_skip_oversize(
-    context: *mut rmw_hdds_context_t,
-    topic: *const c_char,
-    max_len: usize,
-    len_out: *mut usize,
-) -> HddsError {
-    if context.is_null() {
-        return HddsError::HddsInvalidArgument;
-    }
-    hdds_c::hdds_rmw_context_shm_skip_oversize((*context).ctx.as_ptr(), topic, max_len, len_out)
-}
-
-/// Reads one sample from the shared-memory ring for a topic, if any.
-///
-/// # Safety
-///
-/// This function is unsafe because it dereferences raw pointers. Callers must
-/// ensure:
-/// - `context` is a valid, non-null pointer to a live context
-/// - `topic` is a valid, non-null null-terminated C string
-/// - `data_out` addresses at least `max_len` writable bytes
-/// - `len_out` is a valid, non-null pointer for writing the length read
-#[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_shm_try_take(
-    context: *mut rmw_hdds_context_t,
-    topic: *const c_char,
-    data_out: *mut c_void,
-    max_len: usize,
-    len_out: *mut usize,
-) -> HddsError {
-    if context.is_null() {
-        return HddsError::HddsInvalidArgument;
-    }
-    hdds_c::hdds_rmw_context_shm_try_take(
-        (*context).ctx.as_ptr(),
-        topic,
-        data_out,
-        max_len,
-        len_out,
-    )
 }
 
 /// Creates a new data reader for a topic.
@@ -804,6 +730,72 @@ pub unsafe extern "C" fn rmw_hdds_context_create_writer_with_qos(
     }
 }
 
+/// Creates a data writer for a ROS 2 service request or reply.
+///
+/// # Safety
+///
+/// As [`rmw_hdds_context_create_writer_with_qos`].
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_create_service_writer_with_qos(
+    context: *mut rmw_hdds_context_t,
+    topic: *const c_char,
+    qos: *const HddsQoS,
+    out_writer: *mut *mut HddsDataWriter,
+) -> HddsError {
+    if context.is_null() || topic.is_null() || qos.is_null() || out_writer.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    let topic_str = match CStr::from_ptr(topic).to_str() {
+        Ok(s) => s,
+        Err(_) => return HddsError::HddsInvalidArgument,
+    };
+
+    match (*context)
+        .ctx
+        .create_service_writer_with_qos(topic_str, qos)
+    {
+        Ok(ptr) => {
+            out_writer.write(ptr);
+            HddsError::HddsOk
+        }
+        Err(err) => err_from(err),
+    }
+}
+
+/// Creates a data reader for a ROS 2 service request or reply.
+///
+/// # Safety
+///
+/// As [`rmw_hdds_context_create_reader_with_qos`].
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_create_service_reader_with_qos(
+    context: *mut rmw_hdds_context_t,
+    topic: *const c_char,
+    qos: *const HddsQoS,
+    out_reader: *mut *mut HddsDataReader,
+) -> HddsError {
+    if context.is_null() || topic.is_null() || qos.is_null() || out_reader.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    let topic_str = match CStr::from_ptr(topic).to_str() {
+        Ok(s) => s,
+        Err(_) => return HddsError::HddsInvalidArgument,
+    };
+
+    match (*context)
+        .ctx
+        .create_service_reader_with_qos(topic_str, qos)
+    {
+        Ok(ptr) => {
+            out_reader.write(ptr);
+            HddsError::HddsOk
+        }
+        Err(err) => err_from(err),
+    }
+}
+
 /// Destroys a data writer and releases associated resources.
 ///
 /// # Safety
@@ -838,10 +830,11 @@ pub unsafe extern "C" fn rmw_hdds_context_destroy_writer(
 /// - `type_support` is a valid, non-null pointer to type support data
 /// - The lifetime of `type_support` extends for the duration of the context
 #[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_bind_topic_type(
+pub unsafe extern "C" fn rmw_hdds_context_bind_topic_type_with_hash(
     context: *mut rmw_hdds_context_t,
     topic: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
 ) -> HddsError {
     if context.is_null() || topic.is_null() || type_support.is_null() {
         return HddsError::HddsInvalidArgument;
@@ -852,7 +845,10 @@ pub unsafe extern "C" fn rmw_hdds_context_bind_topic_type(
         Err(_) => return HddsError::HddsInvalidArgument,
     };
 
-    match (*context).ctx.bind_topic_type(topic_str, type_support) {
+    match (*context)
+        .ctx
+        .bind_topic_type(topic_str, type_support, type_hash)
+    {
         Ok(()) => HddsError::HddsOk,
         Err(err) => {
             eprintln!(
@@ -862,6 +858,21 @@ pub unsafe extern "C" fn rmw_hdds_context_bind_topic_type(
             err_from(err)
         }
     }
+}
+
+/// Bind a topic to a type support, without a type hash.
+///
+/// Equivalent to `rmw_hdds_context_bind_topic_type_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `rmw_hdds_context_bind_topic_type_with_hash`.
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_bind_topic_type(
+    context: *mut rmw_hdds_context_t,
+    topic: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+) -> HddsError {
+    rmw_hdds_context_bind_topic_type_with_hash(context, topic, type_support, std::ptr::null())
 }
 
 /// Registers a node with the context graph.
@@ -947,12 +958,13 @@ pub unsafe extern "C" fn rmw_hdds_context_unregister_node(
 /// - `type_support` is a valid, non-null pointer to type support data
 /// - The lifetime of `type_support` extends for the duration of the endpoint registration
 #[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_register_publisher_endpoint(
+pub unsafe extern "C" fn rmw_hdds_context_register_publisher_endpoint_with_hash(
     context: *mut rmw_hdds_context_t,
     node_name: *const c_char,
     node_namespace: *const c_char,
     topic_name: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
     endpoint_gid: *const u8,
     qos_profile: *const HddsRmwQosProfile,
 ) -> HddsError {
@@ -994,12 +1006,41 @@ pub unsafe extern "C" fn rmw_hdds_context_register_publisher_endpoint(
         namespace_,
         topic,
         type_support,
+        type_hash,
         gid,
         qos,
     ) {
         Ok(()) => HddsError::HddsOk,
         Err(err) => err_from(err),
     }
+}
+
+/// Register a publisher endpoint, without a type hash.
+///
+/// Equivalent to `rmw_hdds_context_register_publisher_endpoint_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `rmw_hdds_context_register_publisher_endpoint_with_hash`.
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_register_publisher_endpoint(
+    context: *mut rmw_hdds_context_t,
+    node_name: *const c_char,
+    node_namespace: *const c_char,
+    topic_name: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+    endpoint_gid: *const u8,
+    qos_profile: *const HddsRmwQosProfile,
+) -> HddsError {
+    rmw_hdds_context_register_publisher_endpoint_with_hash(
+        context,
+        node_name,
+        node_namespace,
+        topic_name,
+        type_support,
+        std::ptr::null(),
+        endpoint_gid,
+        qos_profile,
+    )
 }
 
 /// Unregisters a publisher endpoint from the context graph.
@@ -1059,12 +1100,13 @@ pub unsafe extern "C" fn rmw_hdds_context_unregister_publisher_endpoint(
 /// - `type_support` is a valid, non-null pointer to type support data
 /// - The lifetime of `type_support` extends for the duration of the endpoint registration
 #[no_mangle]
-pub unsafe extern "C" fn rmw_hdds_context_register_subscription_endpoint(
+pub unsafe extern "C" fn rmw_hdds_context_register_subscription_endpoint_with_hash(
     context: *mut rmw_hdds_context_t,
     node_name: *const c_char,
     node_namespace: *const c_char,
     topic_name: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
     endpoint_gid: *const u8,
     qos_profile: *const HddsRmwQosProfile,
 ) -> HddsError {
@@ -1106,12 +1148,41 @@ pub unsafe extern "C" fn rmw_hdds_context_register_subscription_endpoint(
         namespace_,
         topic,
         type_support,
+        type_hash,
         gid,
         qos,
     ) {
         Ok(()) => HddsError::HddsOk,
         Err(err) => err_from(err),
     }
+}
+
+/// Register a subscription endpoint, without a type hash.
+///
+/// Equivalent to `rmw_hdds_context_register_subscription_endpoint_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `rmw_hdds_context_register_subscription_endpoint_with_hash`.
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_register_subscription_endpoint(
+    context: *mut rmw_hdds_context_t,
+    node_name: *const c_char,
+    node_namespace: *const c_char,
+    topic_name: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+    endpoint_gid: *const u8,
+    qos_profile: *const HddsRmwQosProfile,
+) -> HddsError {
+    rmw_hdds_context_register_subscription_endpoint_with_hash(
+        context,
+        node_name,
+        node_namespace,
+        topic_name,
+        type_support,
+        std::ptr::null(),
+        endpoint_gid,
+        qos_profile,
+    )
 }
 
 /// Unregisters a subscription endpoint from the context graph.
@@ -1561,6 +1632,54 @@ pub unsafe extern "C" fn rmw_hdds_waitset_detach_reader(
     }
 }
 
+/// Attaches a guard condition to a waitset. The attachment key is written to `out_key`.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. Callers must ensure:
+/// - `waitset` is a valid, non-null pointer to a live waitset
+/// - `guard` is a valid, non-null pointer to a live guard condition
+/// - `out_key` is a valid, non-null pointer for writing the key
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_waitset_attach_guard_condition(
+    waitset: *mut rmw_hdds_waitset_t,
+    guard: *const HddsGuardCondition,
+    out_key: *mut u64,
+) -> HddsError {
+    if waitset.is_null() || guard.is_null() || out_key.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    match (*waitset).waitset.attach_guard(guard) {
+        Ok(key) => {
+            out_key.write(key);
+            HddsError::HddsOk
+        }
+        Err(err) => err_from(err),
+    }
+}
+
+/// Detaches a condition from a waitset by the key that its attach returned.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. Callers must ensure:
+/// - `waitset` is a valid, non-null pointer to a live waitset
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_waitset_detach_condition(
+    waitset: *mut rmw_hdds_waitset_t,
+    key: u64,
+) -> HddsError {
+    if waitset.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    match (*waitset).waitset.detach_condition(key) {
+        Ok(()) => HddsError::HddsOk,
+        Err(err) => err_from(err),
+    }
+}
+
 /// Waits for data on attached readers or for the graph guard to trigger.
 ///
 /// # Safety
@@ -1596,7 +1715,7 @@ pub unsafe extern "C" fn rmw_hdds_waitset_wait(
 
     let timeout = timeout_from_ns(timeout_ns);
 
-    let outcome = match (*waitset).waitset.wait(timeout) {
+    let outcome = match (*waitset).waitset.wait_with_capacity(timeout, max_readers) {
         Ok(o) => o,
         Err(err) => return err_from(err),
     };
@@ -1616,6 +1735,107 @@ pub unsafe extern "C" fn rmw_hdds_waitset_wait(
     }
 
     HddsError::HddsOk
+}
+
+/// Waits on an rmw waitset and reports what it woke: the ready readers, the
+/// keys of the attached guards that fired, and whether one of them is the graph
+/// guard. The graph guard is watched only by a waitset it was attached to.
+///
+/// `out_guard_keys` has room for `max_guard_keys` keys. A guard that fired
+/// beyond that is not reported and keeps its trigger for the next wait.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. Callers must ensure:
+/// - `waitset` is a valid, non-null pointer to a live waitset
+/// - `out_readers` holds at least `max_readers` elements (may be null when `max_readers` is 0)
+/// - `out_guard_keys` holds at least `max_guard_keys` elements (may be null when `max_guard_keys` is 0)
+/// - `out_len` and `out_guard_len` are valid, non-null pointers for writing the result counts
+/// - `out_guard_triggered` (if not null) is a valid pointer for writing the graph guard state
+/// - No data races occur on the output memory regions
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_waitset_wait_guards(
+    waitset: *mut rmw_hdds_waitset_t,
+    timeout_ns: i64,
+    out_readers: *mut *mut HddsDataReader,
+    max_readers: usize,
+    out_len: *mut usize,
+    out_guard_triggered: *mut bool,
+    out_guard_keys: *mut u64,
+    max_guard_keys: usize,
+    out_guard_len: *mut usize,
+) -> HddsError {
+    if waitset.is_null() || out_len.is_null() || out_guard_len.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    if out_readers.is_null() && max_readers > 0 {
+        return HddsError::HddsInvalidArgument;
+    }
+    if out_guard_keys.is_null() && max_guard_keys > 0 {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    if !out_guard_triggered.is_null() {
+        out_guard_triggered.write(false);
+    }
+    out_len.write(0);
+    out_guard_len.write(0);
+
+    let timeout = timeout_from_ns(timeout_ns);
+
+    let outcome = match (*waitset)
+        .waitset
+        .wait_with_guards(timeout, max_readers, max_guard_keys)
+    {
+        Ok(o) => o,
+        Err(err) => return err_from(err),
+    };
+
+    if outcome.readers.len() > max_readers {
+        return HddsError::HddsOperationFailed;
+    }
+
+    for (idx, reader) in outcome.readers.iter().enumerate() {
+        out_readers.add(idx).write(*reader);
+    }
+    out_len.write(outcome.readers.len());
+
+    if !out_guard_triggered.is_null() {
+        out_guard_triggered.write(outcome.guard_triggered);
+    }
+
+    for (idx, key) in outcome.guard_keys.iter().enumerate() {
+        out_guard_keys.add(idx).write(*key);
+    }
+    out_guard_len.write(outcome.guard_keys.len());
+
+    HddsError::HddsOk
+}
+
+/// Clears the graph guard condition trigger and reports the value it held, in one
+/// atomic exchange.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. Callers must ensure:
+/// - `context` is a valid, non-null pointer to a live context
+/// - `out_raised` is a valid, non-null pointer for writing the result
+#[no_mangle]
+pub unsafe extern "C" fn rmw_hdds_context_take_graph_guard(
+    context: *mut rmw_hdds_context_t,
+    out_raised: *mut bool,
+) -> HddsError {
+    if context.is_null() || out_raised.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    match (*context).ctx.graph_guard() {
+        Ok(guard) => {
+            out_raised.write(guard.take_trigger());
+            HddsError::HddsOk
+        }
+        Err(err) => err_from(err),
+    }
 }
 
 /// Wait on an rmw waitset and populate the ready subscription indexes.
@@ -1656,7 +1876,10 @@ pub unsafe extern "C" fn rmw_hdds_waitset_wait_indices(
     out_len.write(0);
 
     let timeout = timeout_from_ns(timeout_ns);
-    let outcome = match (*waitset).waitset.wait(timeout) {
+    let outcome = match (*waitset)
+        .waitset
+        .wait_with_capacity(timeout, subscriptions_len)
+    {
         Ok(o) => o,
         Err(err) => return err_from(err),
     };
@@ -1759,6 +1982,26 @@ mod tests {
         );
         assert!(!reader.is_null());
         reader
+    }
+
+    /// Lists the context's graph guard on a wait set, as a caller that listens to
+    /// graph events does: a wait set watches only what it was given. Returns the
+    /// guard handle, to be released after the wait set is destroyed.
+    unsafe fn list_graph_guard(
+        ctx_ptr: *mut rmw_hdds_context_t,
+        waitset_ptr: *mut rmw_hdds_waitset_t,
+    ) -> *const HddsGuardCondition {
+        let mut guard = ptr::null();
+        assert_eq!(
+            rmw_hdds_context_graph_guard_condition(ctx_ptr, &mut guard),
+            HddsError::HddsOk
+        );
+        let mut key = 0u64;
+        assert_eq!(
+            rmw_hdds_waitset_attach_guard_condition(waitset_ptr, guard, &mut key),
+            HddsError::HddsOk
+        );
+        guard
     }
 
     /// The domain rmw_init resolved must reach the participant.
@@ -2052,6 +2295,7 @@ mod tests {
                 rmw_hdds_waitset_attach_reader(waitset_ptr, reader),
                 HddsError::HddsOk
             );
+            let graph = list_graph_guard(ctx_ptr, waitset_ptr);
 
             assert_eq!(rmw_hdds_context_set_guard(ctx_ptr, true), HddsError::HddsOk);
 
@@ -2076,6 +2320,7 @@ mod tests {
             );
 
             rmw_hdds_waitset_destroy(waitset_ptr);
+            rmw_hdds_guard_condition_release(graph);
             rmw_hdds_context_destroy_reader(ctx_ptr, reader);
             rmw_hdds_context_destroy(ctx_ptr);
         }
@@ -2103,6 +2348,7 @@ mod tests {
                 rmw_hdds_waitset_attach_reader(waitset_ptr, reader),
                 HddsError::HddsOk
             );
+            let graph = list_graph_guard(ctx_ptr, waitset_ptr);
 
             let subscriptions = [reader];
             let mut indices = [usize::MAX; 4];
@@ -2132,6 +2378,7 @@ mod tests {
             );
 
             rmw_hdds_waitset_destroy(waitset_ptr);
+            rmw_hdds_guard_condition_release(graph);
             rmw_hdds_context_destroy_reader(ctx_ptr, reader);
             rmw_hdds_context_destroy(ctx_ptr);
         }
@@ -2208,6 +2455,7 @@ mod tests {
                 rmw_hdds_waitset_attach_reader(waitset_ptr, reader),
                 HddsError::HddsOk
             );
+            let graph = list_graph_guard(ctx_ptr, waitset_ptr);
             assert_eq!(rmw_hdds_context_set_guard(ctx_ptr, true), HddsError::HddsOk);
 
             let mut indexes = [usize::MAX; 4];
@@ -2234,6 +2482,7 @@ mod tests {
             );
 
             rmw_hdds_waitset_destroy(waitset_ptr);
+            rmw_hdds_guard_condition_release(graph);
             rmw_hdds_context_destroy_reader(ctx_ptr, reader);
             rmw_hdds_context_destroy(ctx_ptr);
         }

@@ -107,10 +107,10 @@ impl DdsTrait for RawBytes {
 /// Returned by [`Participant::discover_topics()`](super::Participant::discover_topics).
 #[derive(Debug, Clone)]
 pub struct DiscoveredTopicInfo {
-    /// Topic name (e.g., "/chatter")
+    /// Topic name (e.g., "rt/chatter")
     pub name: String,
 
-    /// Type name (e.g., "std_msgs::msg::String")
+    /// Type name (e.g., "std_msgs::msg::dds_::String_")
     pub type_name: String,
 
     /// XTypes TypeIdentifier (for type compatibility checking)
@@ -1071,7 +1071,7 @@ impl super::Participant {
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let participant = Participant::builder("viewer").domain_id(0).build()?;
-    /// let raw_reader = participant.create_raw_reader("/chatter", None)?;
+    /// let raw_reader = participant.create_raw_reader("rt/chatter", None)?;
     ///
     /// let samples = raw_reader.try_take_raw()?;
     /// println!("Received {} raw samples", samples.len());

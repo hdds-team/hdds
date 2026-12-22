@@ -737,12 +737,28 @@ fn a_known_union_branch_with_the_flag_is_accepted() {
     let x1 = hex("0040040001000000\
                   01400200fdff0000\
                   027f0000");
-    // XCDR2: DHEADER 12; EMHEADER1 M=1 LC=2 id 0; M=1 LC=1 id 1.
-    let x2 = hex("0c000000\
+    // XCDR2: DHEADER 14; EMHEADER1 M=1 LC=2 id 0; M=1 LC=1 id 1. The body is
+    // the two headers and their values, 4 + 4 + 4 + 2, and the DHEADER bounds
+    // exactly that: a shorter one would put the branch outside the extent its
+    // own header declares.
+    let x2 = hex("0e000000\
                   000000a001000000\
                   01000090fdff");
     for (bytes, v) in [(x1, CdrVersion::Xcdr1), (x2, CdrVersion::Xcdr2)] {
         let d = decode_dynamic_with_version(&bytes, &td, v).expect("a known branch is accepted");
         assert_eq!(d.value(), &expected);
+        if v == CdrVersion::Xcdr2 {
+            // The hand-written body length is checked against the one this
+            // encoder writes for the same value, so it cannot drift from the
+            // member extents it is supposed to bound. Only the DHEADER: the
+            // rest differs on purpose, since the flag under test here is one
+            // the encoder does not set on a branch.
+            let written = encode_dynamic_with_version(&d, v).expect("re-encode");
+            assert_eq!(
+                written[..4],
+                bytes[..4],
+                "the declared body length must match the members it bounds"
+            );
+        }
     }
 }

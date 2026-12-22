@@ -1,0 +1,60 @@
+# Reproducible build image for the HDDS release binaries.
+#
+#   docker build -f Dockerfile.release -t hdds-release:1.5.0 .
+#   docker run --rm -v "$PWD/out:/out" hdds-release:1.5.0 1.5.0 v1.5.0 /out
+#
+# WHY THIS EXISTS, and it is not only convenience.
+#
+# Building on a developer's machine makes every artefact carry that machine.
+# rustc embeds the source path of each panic location, so the binaries pick up
+# the home directory, the cargo registry path and the build directory. Catching
+# that after the fact is harder than it sounds: one binary carried 217 such
+# paths and another none, so the check has to run per artefact; a remap rule
+# rewrote registry paths to "home/.cargo/..." which then LOOKED like a personal
+# path without being one; and a user name can also be a substring of a copyright
+# header, so grepping for it cannot tell a leak from a licence notice.
+#
+# In here none of that exists. HOME is /root, CARGO_HOME is a fixed path, the
+# source is at /src. Those strings are identical for everyone who builds, so
+# there is nothing machine-specific to remap and nothing ambiguous to grep for.
+# The identity check in the build script becomes a formality instead of an
+# investigation.
+#
+# It also gives the one thing a hosted CI would have given -- anyone can rebuild
+# the exact artefacts -- without putting our release on infrastructure we do not
+# control, and it pins the toolchain, which a host build does not.
+#
+# WHAT IT CANNOT DO: the two macOS targets. They need osxcross and an Apple SDK,
+# and the SDK's licence does not allow redistributing it inside a public image.
+# So macOS is built outside this image, and this image covers Linux x86_64,
+# Linux aarch64 and Windows x86_64. That split is deliberate; do not add the SDK
+# here to make the matrix look tidy.
+
+FROM rust:1.92.0-bookworm
+
+# Pinned so the image is the toolchain, not a moving target.
+RUN rustup target add \
+        x86_64-unknown-linux-gnu \
+        aarch64-unknown-linux-gnu \
+        x86_64-pc-windows-gnu
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc-aarch64-linux-gnu \
+        gcc-mingw-w64-x86-64 \
+        binutils-mingw-w64-x86-64 \
+        cmake \
+        zip \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+
+# The script is copied in rather than mounted, so the image and the procedure
+# that produced a given set of artefacts travel together. Its sha256 goes in the
+# release notes.
+COPY build-release-binaries.sh /usr/local/bin/build-release-binaries.sh
+RUN chmod 755 /usr/local/bin/build-release-binaries.sh
+
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/build-release-binaries.sh"]

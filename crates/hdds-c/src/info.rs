@@ -8,7 +8,7 @@ use std::os::raw::c_char;
 use std::ptr;
 use std::sync::Arc;
 
-use hdds::api::{DataReader, DataWriter, Participant};
+use hdds::api::{DataWriter, Participant};
 
 use super::{BytePayload, HddsDataReader, HddsDataWriter, HddsError, HddsParticipant};
 
@@ -142,8 +142,7 @@ pub unsafe extern "C" fn hdds_reader_topic_name(
         return HddsError::HddsInvalidArgument;
     }
 
-    let reader_ref = &*reader.cast::<DataReader<BytePayload>>();
-    let name = reader_ref.topic_name();
+    let name = crate::on_reader!(&*reader.cast::<crate::CReader>(), r => r.topic_name());
 
     let name_len = name.len();
     *out_len = name_len;

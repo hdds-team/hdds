@@ -377,6 +377,108 @@ const PUBLISHER_GROUP_ENTITY_ID: [u8; 4] = [0x00, 0x00, 0x21, 0x08];
 /// octetsToNextHeader (RTPS v2.5 Sec.9.4.5.1.3). This is the live builders'
 /// own convention (`build_data_frag_packets` returns an empty sequence on
 /// failure and its callers treat it as "not built").
+/// Test-only switch: the DATA of a writer on a switched topic omits PID_KEY_HASH,
+/// so its readers take the key from the body. Compiled only for
+/// tests: no release build has it, and nothing in the C ABI reaches it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod omit_key_hash_for_tests {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    fn topics() -> &'static Mutex<HashSet<String>> {
+        static TOPICS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        TOPICS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn switch_on(topic: &str) {
+        topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(topic.to_owned());
+    }
+
+    pub fn switch_off(topic: &str) {
+        topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(topic);
+    }
+
+    pub fn is_on(topic: &str) -> bool {
+        topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(topic)
+    }
+
+    /// The dispose and unregister DATA(K) of a switched topic omit PID_KEY_HASH
+    /// too: the reader names the instance from the serialized key
+    /// alone. A separate switch from `switch_on`, which covers samples only.
+    fn key_only_topics() -> &'static Mutex<HashSet<String>> {
+        static TOPICS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        TOPICS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn switch_on_key_only(topic: &str) {
+        key_only_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(topic.to_owned());
+    }
+
+    pub fn switch_off_key_only(topic: &str) {
+        key_only_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(topic);
+    }
+
+    pub fn is_on_key_only(topic: &str) -> bool {
+        key_only_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(topic)
+    }
+}
+
+/// The key hash a dispose or unregister DATA(K) carries: the writer's own,
+/// unless the key-only test switch omits it for this topic.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn dispose_key_hash<'a>(topic: &str, key_hash: &'a [u8; 16]) -> Option<&'a [u8; 16]> {
+    if omit_key_hash_for_tests::is_on_key_only(topic) {
+        None
+    } else {
+        Some(key_hash)
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) fn dispose_key_hash<'a>(_topic: &str, key_hash: &'a [u8; 16]) -> Option<&'a [u8; 16]> {
+    Some(key_hash)
+}
+
+/// The key hash a DATA carries: the writer's own, unless the test switch omits
+/// it for this topic.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn data_key_hash<'a>(
+    topic: &str,
+    key_hash: Option<&'a [u8; 16]>,
+) -> Option<&'a [u8; 16]> {
+    if omit_key_hash_for_tests::is_on(topic) {
+        None
+    } else {
+        key_hash
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) fn data_key_hash<'a>(
+    _topic: &str,
+    key_hash: Option<&'a [u8; 16]>,
+) -> Option<&'a [u8; 16]> {
+    key_hash
+}
+
 pub(crate) fn emit_canonical_native(change: &CanonicalChangeView, ctx: &WriterEmitCtx) -> Vec<u8> {
     // Form dispatch selects the flags byte, the inline QoS composition, and
     // whether a serialized payload is appended. The submessage header + fixed
@@ -390,7 +492,7 @@ pub(crate) fn emit_canonical_native(change: &CanonicalChangeView, ctx: &WriterEm
                 change.coherent_sn,
                 change.group_sn,
                 ctx.publisher_entity_id,
-                change.key_hash.as_ref(),
+                data_key_hash(change.topic, change.key_hash.as_ref()),
             ),
             change.serialized_payload,
         ),
@@ -429,7 +531,7 @@ pub(crate) fn emit_canonical_native(change: &CanonicalChangeView, ctx: &WriterEm
                 DISPOSE_FLAGS_LE_Q_K,
                 build_inline_qos_for_dispose(
                     change.topic,
-                    &key_hash,
+                    dispose_key_hash(change.topic, &key_hash),
                     status,
                     coherent_sn,
                     group_sn,
@@ -661,7 +763,7 @@ fn build_inline_qos_for_ecs(
 /// meant to unify.
 fn build_inline_qos_for_dispose(
     topic: &str,
-    key_hash: &[u8; 16],
+    key_hash: Option<&[u8; 16]>,
     status: StatusInfoKind,
     coherent_sn: Option<u64>,
     group_sn: Option<u64>,
@@ -685,10 +787,14 @@ fn build_inline_qos_for_dispose(
         append_pid_group_entity_id(&mut qos, publisher_entity_id);
     }
 
-    // PID_KEY_HASH (0x0070) -- 16 raw bytes (helpers.rs:504-507).
-    qos.extend_from_slice(&PID_KEY_HASH.to_le_bytes());
-    qos.extend_from_slice(&16u16.to_le_bytes());
-    qos.extend_from_slice(key_hash);
+    // PID_KEY_HASH (0x0070) -- 16 raw bytes (helpers.rs:504-507). Omitted by the
+    // key-only test switch: the reader then names the instance from
+    // the serialized key.
+    if let Some(key_hash) = key_hash {
+        qos.extend_from_slice(&PID_KEY_HASH.to_le_bytes());
+        qos.extend_from_slice(&16u16.to_le_bytes());
+        qos.extend_from_slice(key_hash);
+    }
 
     // PID_STATUS_INFO (0x0071) -- 4-octet StatusInfo_t array, BIG-ENDIAN so the
     // flag bits land in octet 3. The value is the #[repr(u32)] discriminant
@@ -2042,5 +2148,118 @@ mod tests {
             "the len==1 non-fragmented case must equal the single-DATA oracle output"
         );
         assert_eq!(frags[0], GOLDEN_DATA_SUBMSG);
+    }
+}
+
+/// Test-only switch: DATA of a writer on a switched topic carries XCDR1.
+/// The writer keeps announcing its own representation, so a reader accepting it refuses
+/// each sample at the representation gate.
+#[cfg(any(test, feature = "test-support"))]
+pub mod xcdr1_samples_for_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Set while at least one topic is switched on: the hot path of every DATA
+    /// reads this flag and takes the lock only when it is set (test-support
+    /// builds), so a build with the feature but no switch armed pays one load.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Topic -> the inclusive range of sequence numbers sent as XCDR1.
+    fn topics() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+        static TOPICS: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+        TOPICS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Every sample of the topic is sent as XCDR1.
+    pub fn switch_on(topic: &str) {
+        switch_on_from(topic, 0);
+    }
+
+    /// Samples with sequence number `first_sn` and above are sent as XCDR1;
+    /// the ones below keep the writer's own representation.
+    pub fn switch_on_from(topic: &str, first_sn: u64) {
+        switch_on_range(topic, first_sn, u64::MAX);
+    }
+
+    /// Samples with sequence numbers in `first_sn..=last_sn` are sent as XCDR1;
+    /// every other sample keeps the writer's own representation.
+    pub fn switch_on_range(topic: &str, first_sn: u64, last_sn: u64) {
+        let mut map = topics().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(topic.to_owned(), (first_sn, last_sn));
+        ARMED.store(true, Ordering::Release);
+    }
+
+    pub fn switch_off(topic: &str) {
+        let mut map = topics().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(topic);
+        if map.is_empty() {
+            ARMED.store(false, Ordering::Release);
+        }
+    }
+
+    /// The dispose and unregister DATA(K) of a switched topic carry their key
+    /// as XCDR1. A separate switch from `switch_on`, which covers samples only.
+    fn lifecycle_topics() -> &'static Mutex<std::collections::HashSet<String>> {
+        static TOPICS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        TOPICS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    }
+
+    pub fn switch_on_lifecycle(topic: &str) {
+        lifecycle_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(topic.to_owned());
+    }
+
+    pub fn switch_off_lifecycle(topic: &str) {
+        lifecycle_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(topic);
+    }
+
+    static LIFECYCLE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The number of lifecycle changes sent as XCDR1 by this switch in this process.
+    pub fn lifecycle_sent() -> u64 {
+        LIFECYCLE_SENT.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn lifecycle_version_for(
+        topic: &str,
+        version: crate::dds::CdrVersion,
+    ) -> crate::dds::CdrVersion {
+        if lifecycle_topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(topic)
+        {
+            LIFECYCLE_SENT.fetch_add(1, Ordering::SeqCst);
+            crate::dds::CdrVersion::Xcdr1
+        } else {
+            version
+        }
+    }
+
+    pub(crate) fn version_for(
+        topic: &str,
+        sequence: u64,
+        version: crate::dds::CdrVersion,
+    ) -> crate::dds::CdrVersion {
+        if !ARMED.load(Ordering::Acquire) {
+            return version;
+        }
+        let range = topics()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(topic)
+            .copied();
+        match range {
+            Some((first, last)) if (first..=last).contains(&sequence) => {
+                crate::dds::CdrVersion::Xcdr1
+            }
+            _ => version,
+        }
     }
 }

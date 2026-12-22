@@ -16,7 +16,7 @@ use crate::config::{
 use crate::core::discovery::multicast::{build_spdp_dispose_packet, build_spdp_rtps_packet};
 use crate::core::discovery::{DiscoveryHint, SpdpPeerSet, GUID};
 use crate::protocol::discovery::SpdpData;
-use crate::transport::UdpTransport;
+use crate::transport::{PortMapping, UdpTransport};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -630,11 +630,8 @@ fn seed_configured_peers(peer_set: &SpdpPeerSet, transport: &UdpTransport) {
         // locator: the announced list can carry external entries whose port
         // belongs to a NAT, and it can be empty.
         let our_port = transport.metatraffic_unicast_port();
-        for participant_id in 0..8u16 {
-            let peer_port = 7410 + participant_id * 2;
-            if peer_port != our_port {
-                peer_set.add_static(SocketAddr::from(([127, 0, 0, 1], peer_port)));
-            }
+        for peer_port in reuseport_peer_ports(transport.domain_id(), our_port) {
+            peer_set.add_static(SocketAddr::from(([127, 0, 0, 1], peer_port)));
         }
         log::info!(
             "[spdp_announcer] HDDS_REUSEPORT=1 - added localhost unicast peers for same-machine discovery ({} peers total)",
@@ -652,6 +649,16 @@ fn seed_configured_peers(peer_set: &SpdpPeerSet, transport: &UdpTransport) {
             log::debug!("  -> {}", peer);
         }
     }
+}
+
+/// Localhost metatraffic unicast ports of participants 0-7 on `domain_id`,
+/// excluding `our_port`. `PortMapping::calculate` applies the domain offset.
+fn reuseport_peer_ports(domain_id: u32, our_port: u16) -> Vec<u16> {
+    (0..8u8)
+        .filter_map(|participant_id| PortMapping::calculate(domain_id, participant_id).ok())
+        .map(|mapping| mapping.metatraffic_unicast)
+        .filter(|&port| port != our_port)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1094,5 +1101,22 @@ mod tests {
         }
 
         drop(announcer);
+    }
+
+    #[test]
+    fn reuseport_peer_ports_on_domain0_skip_our_own_port() {
+        assert_eq!(
+            reuseport_peer_ports(0, 7412),
+            vec![7410, 7414, 7416, 7418, 7420, 7422, 7424]
+        );
+    }
+
+    #[test]
+    fn reuseport_peer_ports_apply_the_domain_offset() {
+        // 7400 + 250 * 39 + 10 = 17160
+        assert_eq!(
+            reuseport_peer_ports(39, 0),
+            vec![17160, 17162, 17164, 17166, 17168, 17170, 17172, 17174]
+        );
     }
 }

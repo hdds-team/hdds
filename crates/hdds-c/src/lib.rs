@@ -25,6 +25,13 @@ mod dynamic_ffi;
 mod filter_ffi;
 mod info;
 mod key_ffi;
+mod key_plan;
+
+/// The one lock of every hdds-c unit test that creates a participant or sets
+/// HDDS_DOMAIN_ID: the variable is process-wide, so two such tests running at
+/// once can put the writer and the reader of one test on different domains.
+#[cfg(test)]
+pub(crate) static TEST_DOMAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod key_tests;
 mod listener;
@@ -93,9 +100,9 @@ use hdds::xtypes::{rosidl_message_type_support_t, RosidlError};
 use hdds::api::Error as ApiError;
 #[cfg(feature = "rmw")]
 use rmw::{
-    decode_special, deserialize_dynamic_to_ros, encode_special, map_api_error,
-    ros2_type_to_descriptor, serialize_from_ros, ForeignRmwContext, ForeignRmwWaitSet,
-    Ros2CodecKind,
+    decode_special, deserialize_dynamic_to_ros, encode_special, is_cpp_typesupport, map_api_error,
+    ros2_type_to_descriptor, serialize_from_ros, walk_error_code, ForeignRmwContext,
+    ForeignRmwWaitSet, Ros2CodecKind,
 };
 #[cfg(feature = "rmw")]
 use std::ffi::CString;
@@ -117,15 +124,6 @@ type HddsEndpointVisitor = Option<
         *mut c_void,
     ),
 >;
-
-#[cfg(feature = "rmw")]
-fn normalize_ros_type_name(type_name: &str) -> String {
-    if type_name.contains("::") {
-        type_name.replace("::", "/")
-    } else {
-        type_name.to_string()
-    }
-}
 
 /// Opaque handle to a Participant
 pub struct HddsParticipant {
@@ -157,28 +155,152 @@ pub struct HddsStatusCondition {
     _private: [u8; 0],
 }
 
-/// Every `HddsDataReader` handle is the raw pointer of an
-/// `Arc<DataReader<BytePayload>>` (`Arc::into_raw`), never a `Box`: the
-/// ReadCondition / QueryCondition surface keeps a weak link to the reader
-/// and needs an `Arc` to clone from the handle. The pointer points at the
-/// `DataReader` itself, so the read-only casts
-/// (`&*reader.cast::<DataReader<BytePayload>>()`) work directly.
+/// Every `HddsDataReader` handle is the raw pointer of an `Arc<CReader>`
+/// (`Arc::into_raw`), never a `Box`: the ReadCondition / QueryCondition surface
+/// keeps a weak link to the reader and needs an `Arc` to clone from the handle.
+/// The pointer points at the `CReader`, plain or keyed, never at a `DataReader`:
+/// a cast of the handle to `DataReader<_>` reads the wrong type. Reach the reader
+/// through [`plain_reader`], [`plain_reader_arc`], `on_reader!` or
+/// [`reader_arc_from_handle`].
 pub(crate) fn reader_into_handle(reader: DataReader<BytePayload>) -> *mut HddsDataReader {
-    Arc::into_raw(Arc::new(reader))
+    Arc::into_raw(Arc::new(CReader::Plain(Arc::new(reader))))
         .cast_mut()
         .cast::<HddsDataReader>()
 }
+
+/// A keyed C reader's handle: its samples carry the wire key, see
+/// `KeyedBytePayload`. The same C functions serve both kinds through
+/// [`CReader`]; a plain reader's behaviour is unchanged.
+pub(crate) fn keyed_reader_into_handle(
+    reader: DataReader<KeyedBytePayload>,
+) -> *mut HddsDataReader {
+    Arc::into_raw(Arc::new(CReader::Keyed(Arc::new(reader))))
+        .cast_mut()
+        .cast::<HddsDataReader>()
+}
+
+/// A keyed reader of `topic`, made the way [`nameless_reader`] makes a plain one.
+pub(crate) fn keyed_nameless_reader(
+    participant: &Arc<Participant>,
+    topic: &str,
+    qos: QoS,
+) -> hdds::dds::Result<DataReader<KeyedBytePayload>> {
+    participant
+        .topic::<KeyedBytePayload>(topic)?
+        .reader()
+        .qos(qos)
+        .adopting_type_name()
+        .build()
+}
+
+/// The reader behind a C handle, of either kind.
+pub(crate) enum CReader {
+    Plain(Arc<DataReader<BytePayload>>),
+    /// A keyed C reader (`hdds_reader_create_keyed`): its samples carry the wire key.
+    Keyed(Arc<DataReader<KeyedBytePayload>>),
+}
+
+/// A reader sample seen as the plain bytes a C taker gets.
+pub(crate) trait PlainSample {
+    fn plain(&self) -> &BytePayload;
+}
+
+impl PlainSample for BytePayload {
+    fn plain(&self) -> &BytePayload {
+        self
+    }
+}
+
+impl PlainSample for KeyedBytePayload {
+    fn plain(&self) -> &BytePayload {
+        KeyedBytePayload::plain(self)
+    }
+}
+
+/// The plain reader behind a handle made by a plain constructor. The rmw
+/// context and the tests only make plain readers, so a keyed handle here is a
+/// programming error: it panics rather than hand out the wrong sample type.
+///
+/// # Safety
+/// - `reader` must be a live handle produced by [`reader_into_handle`] or
+///   [`keyed_reader_into_handle`].
+// The rmw context and the tests reach plain readers through these two helpers.
+#[allow(dead_code)]
+pub(crate) unsafe fn plain_reader<'a>(reader: *mut HddsDataReader) -> &'a DataReader<BytePayload> {
+    match &*reader.cast::<CReader>() {
+        CReader::Plain(r) => r,
+        CReader::Keyed(_) => panic!("plain_reader called on a keyed reader handle"),
+    }
+}
+
+/// The `Arc` of the plain reader behind a handle (for `self: &Arc<Self>`
+/// methods). Same contract as [`plain_reader`].
+///
+/// # Safety
+/// - `reader` must be a live handle produced by [`reader_into_handle`] or
+///   [`keyed_reader_into_handle`].
+#[allow(dead_code)]
+pub(crate) unsafe fn plain_reader_arc(reader: *mut HddsDataReader) -> Arc<DataReader<BytePayload>> {
+    match &*reader.cast::<CReader>() {
+        CReader::Plain(r) => Arc::clone(r),
+        CReader::Keyed(_) => panic!("plain_reader_arc called on a keyed reader handle"),
+    }
+}
+
+/// Run the same expression on whichever reader the handle holds.
+macro_rules! on_reader {
+    ($reader:expr, $r:ident => $body:expr) => {
+        match $reader {
+            $crate::CReader::Plain($r) => $body,
+            $crate::CReader::Keyed($r) => $body,
+        }
+    };
+}
+pub(crate) use on_reader;
 
 /// Clone the `Arc` behind a reader handle without consuming it.
 ///
 /// # Safety
 /// - `reader` must be a live handle produced by [`reader_into_handle`].
-pub(crate) unsafe fn reader_arc_from_handle(
-    reader: *mut HddsDataReader,
-) -> Arc<DataReader<BytePayload>> {
-    let raw = reader.cast::<DataReader<BytePayload>>().cast_const();
+pub(crate) unsafe fn reader_arc_from_handle(reader: *mut HddsDataReader) -> Arc<CReader> {
+    let raw = reader.cast::<CReader>().cast_const();
     Arc::increment_strong_count(raw);
     Arc::from_raw(raw)
+}
+
+/// Readers created as ROS 2 service endpoints, by handle address. Process-wide,
+/// because the service take entry point receives the reader alone. A handle
+/// leaves the set when its storage is released, so an address reused by a later
+/// reader is never mistaken for a service endpoint.
+fn service_reader_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static HANDLES: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    HANDLES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// The registry, locked. A panic that poisoned it left a set that is still
+/// whole (every critical section is one insert, remove or lookup), so the lock
+/// is taken back rather than refusing every service endpoint for the rest of
+/// the process.
+fn lock_service_readers() -> std::sync::MutexGuard<'static, std::collections::HashSet<usize>> {
+    service_reader_handles()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records a reader created as a service endpoint.
+#[cfg(feature = "rmw")]
+pub(crate) fn note_service_reader(handle: *const c_void) {
+    lock_service_readers().insert(handle as usize);
+}
+
+/// Forgets a reader handle whose storage is released.
+pub(crate) fn forget_service_reader(handle: *const c_void) {
+    lock_service_readers().remove(&(handle as usize));
+}
+
+/// Whether a reader handle was created as a service endpoint.
+pub(crate) fn is_service_reader(handle: *const c_void) -> bool {
+    lock_service_readers().contains(&(handle as usize))
 }
 
 /// Take the handle's own reference back (the destroy path).
@@ -187,9 +309,8 @@ pub(crate) unsafe fn reader_arc_from_handle(
 /// - `reader` must be a live handle produced by [`reader_into_handle`],
 ///   and must not be used afterwards.
 pub(crate) unsafe fn reader_release_handle(reader: *mut HddsDataReader) {
-    drop(Arc::from_raw(
-        reader.cast::<DataReader<BytePayload>>().cast_const(),
-    ));
+    forget_service_reader(reader.cast::<c_void>());
+    drop(Arc::from_raw(reader.cast::<CReader>().cast_const()));
 }
 
 /// Opaque handle to an rmw context
@@ -433,9 +554,42 @@ fn map_rosidl_error(err: &RosidlError) -> HddsError {
         | RosidlError::NullMembers
         | RosidlError::InvalidUtf8(_)
         | RosidlError::BoundOverflow { .. }
+        | RosidlError::UnsupportedTypeSupport { .. }
         | RosidlError::UnsupportedType(_) => HddsError::HddsInvalidArgument,
         RosidlError::MissingHash | RosidlError::Builder(_) => HddsError::HddsOperationFailed,
     }
+}
+
+/// RIHS type hash of a ROS 2 type support, as copied by the caller from the distribution's
+/// own `rosidl_type_hash_t`. Passed as a pointer that may be NULL when the distribution
+/// exposes no hash. The walker never reads the hash from the type support handle.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HddsRosTypeHash {
+    /// Hash version (`rosidl_type_hash_t::version`).
+    pub version: u8,
+    /// Hash bytes (`rosidl_type_hash_t::value`), 32 bytes.
+    pub value: [u8; 32],
+}
+
+// The C header carries the literal size, so the Rust side pins it to the hash size the
+// rest of the crate uses.
+const _: () = assert!(ROS_HASH_SIZE == 32);
+
+/// Converts the optional hash pointer received over the C ABI.
+///
+/// # Safety
+/// `type_hash` must be NULL or point to a readable `HddsRosTypeHash`.
+#[cfg(feature = "xtypes")]
+unsafe fn ros_type_hash_from_ffi(
+    type_hash: *const HddsRosTypeHash,
+) -> Option<hdds::xtypes::rosidl_type_hash_t> {
+    type_hash
+        .as_ref()
+        .map(|hash| hdds::xtypes::rosidl_type_hash_t {
+            version: hash.version,
+            value: hash.value,
+        })
 }
 
 /// Generic payload wrapper for serialization
@@ -560,6 +714,101 @@ impl DDS for BytePayload {
             .map_or_else(Vec::new, |key| key.payload.clone())
     }
 }
+
+/// A payload of a keyed C reader. The writer's 16-byte wire key (PID_KEY_HASH,
+/// or nil when the wire carries none) precedes the caller's bytes in retained
+/// storage, and `decode` reads it back, so the instance survives the store
+/// re-encode: the TYPE carries the key, no per-reader state is needed. Same
+/// shape as live capture's `CapturedBytes`, except `has_key()` is true and
+/// `captures_wire_identity()` false, so the announced entity kind follows
+/// `has_key()` (announce.rs, the non-capturing branch) and the instance is the
+/// decoded key (local_door.rs `instance_of`).
+// Constructed by the keyed C reader handle, which the next step types over it;
+// until then only the unit tests build it.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct KeyedBytePayload {
+    bytes: BytePayload,
+    key: [u8; 16],
+}
+
+#[allow(dead_code)]
+impl KeyedBytePayload {
+    /// The caller's bytes, without the key: what a C taker hands out.
+    pub(crate) fn into_plain(self) -> BytePayload {
+        self.bytes
+    }
+
+    /// The caller's bytes, borrowed (the size gate looks at them first).
+    pub(crate) fn plain(&self) -> &BytePayload {
+        &self.bytes
+    }
+
+    /// The instance this sample belongs to (nil when the wire carried no key).
+    pub(crate) fn wire_key(&self) -> [u8; 16] {
+        self.key
+    }
+}
+
+impl DDS for KeyedBytePayload {
+    fn type_descriptor() -> &'static TypeDescriptor {
+        BytePayload::type_descriptor()
+    }
+
+    fn encode(&self, buf: &mut [u8], version: hdds::CdrVersion) -> hdds::api::Result<usize> {
+        if buf.len() < 16 {
+            return Err(hdds::api::Error::BufferTooSmall);
+        }
+        buf[..16].copy_from_slice(&self.key);
+        Ok(16 + self.bytes.encode(&mut buf[16..], version)?)
+    }
+
+    fn decode(buf: &[u8], version: hdds::CdrVersion) -> hdds::api::Result<Self> {
+        if buf.len() < 16 {
+            return Err(hdds::api::Error::SerializationError);
+        }
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&buf[..16]);
+        Ok(KeyedBytePayload {
+            bytes: BytePayload::decode(&buf[16..], version)?,
+            key,
+        })
+    }
+
+    fn encodes_xcdr1_natively() -> bool {
+        BytePayload::encodes_xcdr1_natively()
+    }
+
+    fn has_key() -> bool {
+        true
+    }
+
+    /// The key header this type writes ahead of its body (see `encode`).
+    fn key_header_len() -> usize {
+        16
+    }
+
+    /// Receipt and local capture prefix the wire key; a missing key is nil.
+    fn capture_wire_data(data: &[u8], key_hash: Option<[u8; 16]>) -> std::borrow::Cow<'_, [u8]> {
+        let mut captured = Vec::with_capacity(16 + data.len());
+        captured.extend_from_slice(&key_hash.unwrap_or([0; 16]));
+        captured.extend_from_slice(data);
+        std::borrow::Cow::Owned(captured)
+    }
+
+    fn instance_key(&self) -> Option<[u8; 16]> {
+        Some(self.key)
+    }
+
+    fn compute_key(&self) -> [u8; 16] {
+        self.key
+    }
+}
+
+#[cfg(test)]
+mod keyed_payload_tests;
+#[cfg(test)]
+mod keyed_reader_tests;
 
 /// The QoS of a writer created through the C ABI: `qos`, with
 /// DATA_REPRESENTATION set to XCDR2 when the caller set none.
@@ -824,13 +1073,15 @@ pub unsafe extern "C" fn hdds_participant_graph_guard_condition(
 /// # Safety
 /// - `participant` must be a valid handle from `hdds_participant_create`.
 /// - `type_support` must be a valid `rosidl_message_type_support_t` pointer.
+/// - `type_hash` must be NULL or point to an `HddsRosTypeHash` copied from the distribution.
 /// - `out_handle` must be a valid pointer to write the result.
 #[cfg(feature = "xtypes")]
 #[no_mangle]
-pub unsafe extern "C" fn hdds_participant_register_type_support(
+pub unsafe extern "C" fn hdds_participant_register_type_support_with_hash(
     participant: *mut HddsParticipant,
     distro: u32,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
     out_handle: *mut *const HddsTypeObject,
 ) -> HddsError {
     if participant.is_null() || type_support.is_null() || out_handle.is_null() {
@@ -844,7 +1095,10 @@ pub unsafe extern "C" fn hdds_participant_register_type_support(
     let participant_ref = &*participant.cast::<Arc<Participant>>();
     out_handle.write(std::ptr::null());
 
-    match unsafe { participant_ref.register_type_from_type_support(distro, type_support) } {
+    let hash = unsafe { ros_type_hash_from_ffi(type_hash) };
+    match unsafe {
+        participant_ref.register_type_from_type_support(distro, type_support, hash.as_ref())
+    } {
         Ok(handle) => {
             let raw: *const TypeObjectHandle = Arc::into_raw(handle);
             out_handle.write(raw.cast::<HddsTypeObject>());
@@ -852,6 +1106,29 @@ pub unsafe extern "C" fn hdds_participant_register_type_support(
         }
         Err(err) => map_rosidl_error(&err),
     }
+}
+
+/// Register a ROS 2 type support with the participant, without a type hash.
+///
+/// Equivalent to `hdds_participant_register_type_support_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `hdds_participant_register_type_support_with_hash`.
+#[cfg(feature = "xtypes")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_participant_register_type_support(
+    participant: *mut HddsParticipant,
+    distro: u32,
+    type_support: *const rosidl_message_type_support_t,
+    out_handle: *mut *const HddsTypeObject,
+) -> HddsError {
+    hdds_participant_register_type_support_with_hash(
+        participant,
+        distro,
+        type_support,
+        std::ptr::null(),
+        out_handle,
+    )
 }
 
 /// Release a type object handle.
@@ -1264,6 +1541,100 @@ pub unsafe extern "C" fn hdds_writer_create_with_type(
     writer_into_handle(writer)
 }
 
+/// Create a ROS 2 service request or reply writer announcing `type_name`.
+/// Its samples are service frames (`hdds_writer_write_svc`), and it matches only
+/// the service framings this release reads. A type name is required: a service
+/// endpoint is matched by its type.
+///
+/// # Safety
+/// - `participant` must be a valid pointer returned from `hdds_participant_create`
+/// - `topic_name` and `type_name` must be valid null-terminated C strings
+/// - `qos` must be NULL or a valid pointer returned from `hdds_qos_*` functions
+#[no_mangle]
+pub unsafe extern "C" fn hdds_writer_create_service_with_type(
+    participant: *mut HddsParticipant,
+    topic_name: *const c_char,
+    type_name: *const c_char,
+    qos: *const HddsQoS,
+) -> *mut HddsDataWriter {
+    if participant.is_null() || topic_name.is_null() || type_name.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return ptr::null_mut();
+    };
+    let Ok(type_str) = CStr::from_ptr(type_name).to_str() else {
+        return ptr::null_mut();
+    };
+    if type_str.is_empty() {
+        return ptr::null_mut();
+    }
+    let participant_ref = &*participant.cast::<Arc<Participant>>();
+    let qos_value = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let Ok(topic) = participant_ref.topic::<BytePayload>(topic_str) else {
+        return ptr::null_mut();
+    };
+    let Ok(writer) = topic
+        .writer()
+        .qos(sdk_writer_qos(qos_value))
+        .with_type_name(type_str)
+        .service_endpoint()
+        .build()
+    else {
+        return ptr::null_mut();
+    };
+    writer_into_handle(writer)
+}
+
+/// Create a ROS 2 service request or reply reader announcing `type_name`. See
+/// `hdds_writer_create_service_with_type`.
+///
+/// # Safety
+/// As `hdds_writer_create_service_with_type`.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_reader_create_service_with_type(
+    participant: *mut HddsParticipant,
+    topic_name: *const c_char,
+    type_name: *const c_char,
+    qos: *const HddsQoS,
+) -> *mut HddsDataReader {
+    if participant.is_null() || topic_name.is_null() || type_name.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return ptr::null_mut();
+    };
+    let Ok(type_str) = CStr::from_ptr(type_name).to_str() else {
+        return ptr::null_mut();
+    };
+    if type_str.is_empty() {
+        return ptr::null_mut();
+    }
+    let participant_ref = &*participant.cast::<Arc<Participant>>();
+    let qos_value = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let Ok(topic) = participant_ref.topic::<BytePayload>(topic_str) else {
+        return ptr::null_mut();
+    };
+    let Ok(reader) = topic
+        .reader()
+        .qos(sdk_reader_qos(qos_value))
+        .with_type_name(type_str)
+        .service_endpoint()
+        .build()
+    else {
+        return ptr::null_mut();
+    };
+    reader_into_handle(reader)
+}
+
 /// The type name a C caller asked for: `Ok(None)` for NULL or an empty
 /// string (an endpoint with no type of its own, which adopts one), `Ok(Some)`
 /// for a name, `Err(())` for bytes that are not UTF-8 (logged; the caller
@@ -1656,6 +2027,313 @@ pub unsafe extern "C" fn hdds_reader_take_ex(
     reader_take_into(reader, data_out, max_len, len_out, encapsulation_id_out)
 }
 
+// ---- Service samples (ROS 2 request/reply framing) ----
+//
+/// Service family of an OOB reply: `related_guid` and `related_sn` are the
+/// identity of the request it answers.
+pub const HDDS_SVC_FAMILY_OOB: u8 = 1;
+/// Service family of an IB16 sample: `ib16` holds the 16 prefix bytes (the
+/// instance id, then the sequence number).
+pub const HDDS_SVC_FAMILY_IB16: u8 = 2;
+/// Service family of an OOB request: `related_guid` is the client's reply
+/// reader; the identity SN goes out UNKNOWN and the DATA sequence number is
+/// the request's sequence number.
+pub const HDDS_SVC_FAMILY_OOB_REQUEST: u8 = 3;
+/// Bit of a service family mask: at least one matched reader is OOB.
+pub const HDDS_SVC_MASK_OOB: u8 = 1;
+/// Bit of a service family mask: at least one matched reader is IB16.
+pub const HDDS_SVC_MASK_IB16: u8 = 2;
+/// Bytes of an OOB service frame before its body: family, GUID, sequence number.
+pub const HDDS_SVC_OOB_HEADER_BYTES: usize = 25;
+/// Bytes of an IB16 service frame before its body: family, 16 prefix bytes.
+pub const HDDS_SVC_IB16_HEADER_BYTES: usize = 17;
+
+// The C constants above are the core's values: a mismatch fails the build.
+const _: () = assert!(HDDS_SVC_FAMILY_OOB == hdds::dds::service_frame::FAMILY_OOB);
+const _: () = assert!(HDDS_SVC_FAMILY_IB16 == hdds::dds::service_frame::FAMILY_IB16);
+const _: () = assert!(HDDS_SVC_FAMILY_OOB_REQUEST == hdds::dds::service_frame::FAMILY_OOB_REQUEST);
+const _: () = assert!(HDDS_SVC_OOB_HEADER_BYTES == hdds::dds::service_frame::OOB_HEADER_LEN);
+const _: () = assert!(HDDS_SVC_IB16_HEADER_BYTES == hdds::dds::service_frame::IB16_HEADER_LEN);
+
+/// Copy 16 bytes from a caller pointer that the caller guarantees is valid.
+unsafe fn read_16(ptr: *const u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), 16);
+    out
+}
+
+/// Write one service sample. `family` is one of the `HDDS_SVC_FAMILY_*` codes.
+///
+/// `family` is `HDDS_SVC_FAMILY_OOB` (a reply), `HDDS_SVC_FAMILY_OOB_REQUEST`
+/// (a request) or `HDDS_SVC_FAMILY_IB16`.
+///
+/// `expected_families` (bit 1 = OOB, bit 2 = IB16): 0 means no check (replies).
+/// Otherwise the write is refused unless the writer's current family mask has
+/// at most one family and that family is in `expected_families`, so a client
+/// never sends a request to a mixed set of servers.
+///
+/// `sn_out` may be NULL; when not, it receives the DATA sequence number the
+/// sample was written with (the request's SN, which the server echoes).
+///
+/// # Safety
+/// `writer` must be a live writer handle; `related_guid` and `ib16` must point
+/// to 16 readable bytes; `data` must point to `len` readable bytes (or be
+/// NULL when `len` is 0); `sn_out` NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_writer_write_svc(
+    writer: *mut HddsDataWriter,
+    data: *const c_void,
+    len: usize,
+    family: u8,
+    expected_families: u8,
+    related_guid: *const u8,
+    related_sn: i64,
+    ib16: *const u8,
+    sn_out: *mut i64,
+) -> HddsError {
+    if writer.is_null() || related_guid.is_null() || ib16.is_null() || (data.is_null() && len != 0)
+    {
+        return HddsError::HddsInvalidArgument;
+    }
+    let identity = match family {
+        HDDS_SVC_FAMILY_OOB => hdds::dds::service_frame::ServiceIdentity::Reply {
+            related_guid: read_16(related_guid),
+            related_sn: related_sn as u64,
+        },
+        HDDS_SVC_FAMILY_OOB_REQUEST => hdds::dds::service_frame::ServiceIdentity::Request {
+            reply_reader: read_16(related_guid),
+        },
+        HDDS_SVC_FAMILY_IB16 => hdds::dds::service_frame::ServiceIdentity::Ib16 {
+            prefix: read_16(ib16),
+        },
+        _ => return HddsError::HddsInvalidArgument,
+    };
+    let body: &[u8] = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data.cast::<u8>(), len)
+    };
+    let writer_ref = &*writer.cast::<DataWriter<BytePayload>>();
+    let payload = BytePayload::to_write(body.to_vec());
+    match writer_ref.write_service(&payload, identity, expected_families) {
+        Ok(sn) => {
+            if !sn_out.is_null() {
+                *sn_out = sn as i64;
+            }
+            HddsError::HddsOk
+        }
+        Err(err) => {
+            // The C status cannot say why: the reason is logged here.
+            log::error!("[HDDS-C] service sample refused: {err}");
+            HddsError::HddsOperationFailed
+        }
+    }
+}
+
+/// Write one service request in the wire family the matched servers take. The
+/// core reads the family once, at this call, and writes in that family:
+/// `HDDS_SVC_FAMILY_IB16` (identity `ib16`) when the matched servers are IB16
+/// only, `HDDS_SVC_FAMILY_OOB_REQUEST` (reply reader `reply_reader`) otherwise,
+/// including when no server is matched. The family written is returned in
+/// `family_out`, and the DATA sequence number of the sample in `sn_out`. Servers
+/// of two wire families refuse the request (`HddsInvalidState`).
+///
+/// # Safety
+/// `writer` must be a live writer handle; `data` must be valid for `len` bytes
+/// (NULL only when `len` is 0); `reply_reader` and `ib16` must each point to 16
+/// readable bytes; `sn_out` and `family_out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_writer_write_svc_request(
+    writer: *mut HddsDataWriter,
+    data: *const c_void,
+    len: usize,
+    reply_reader: *const u8,
+    ib16: *const u8,
+    sn_out: *mut i64,
+    family_out: *mut u8,
+) -> HddsError {
+    if writer.is_null()
+        || reply_reader.is_null()
+        || ib16.is_null()
+        || sn_out.is_null()
+        || family_out.is_null()
+        || (data.is_null() && len != 0)
+    {
+        return HddsError::HddsInvalidArgument;
+    }
+    let body: &[u8] = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data.cast::<u8>(), len)
+    };
+    let writer_ref = &*writer.cast::<DataWriter<BytePayload>>();
+    let payload = BytePayload::to_write(body.to_vec());
+    match writer_ref.write_service_request(&payload, read_16(reply_reader), read_16(ib16)) {
+        Ok((sn, family)) => {
+            *sn_out = sn as i64;
+            *family_out = family;
+            HddsError::HddsOk
+        }
+        Err(hdds::api::Error::InvalidState(reason)) => {
+            log::error!("[HDDS-C] service request refused: {reason}");
+            HddsError::HddsInvalidState
+        }
+        Err(err) => {
+            log::error!("[HDDS-C] service request refused: {err}");
+            HddsError::HddsOperationFailed
+        }
+    }
+}
+
+/// The current service family mask of a writer: `HDDS_SVC_MASK_OOB` (bit 1) when
+/// the matched readers include an OOB reader, `HDDS_SVC_MASK_IB16` (bit 2) when
+/// they include an IB16 reader. A reader of the writer's own participant or
+/// process counts as OOB. Zero when no matched reader of either family is known.
+///
+/// # Safety
+/// `writer` must be a live writer handle; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_writer_svc_family_mask(
+    writer: *mut HddsDataWriter,
+    out: *mut u8,
+) -> HddsError {
+    if writer.is_null() || out.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let writer_ref = &*writer.cast::<DataWriter<BytePayload>>();
+    match writer_ref.service_family_mask() {
+        Some(mask) => {
+            *out = mask;
+            HddsError::HddsOk
+        }
+        None => HddsError::HddsInvalidArgument,
+    }
+}
+
+/// Take one service sample. Its BODY is copied to `data_out` (the framing is
+/// stripped); `family_out` receives the family (1 OOB, 2 IB16) or 0 when the
+/// sample is not a service frame (the caller drops it). For OOB,
+/// `related_guid_out` and `related_sn_out` receive the identity (for a request,
+/// the DATA sequence number); for IB16, `ib16_out` receives the prefix bytes.
+/// Buffer rules as `hdds_reader_take`: a body that does not fit is refused and
+/// stays in the reader; `len_out` then names the required size.
+///
+/// # Safety
+/// Pointers must be valid for the sizes stated; `len_out` must be non-NULL.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_reader_take_svc(
+    reader: *mut HddsDataReader,
+    data_out: *mut c_void,
+    max_len: usize,
+    len_out: *mut usize,
+    family_out: *mut u8,
+    related_guid_out: *mut u8,
+    related_sn_out: *mut i64,
+    ib16_out: *mut u8,
+) -> HddsError {
+    if reader.is_null()
+        || data_out.is_null()
+        || len_out.is_null()
+        || family_out.is_null()
+        || related_guid_out.is_null()
+        || related_sn_out.is_null()
+        || ib16_out.is_null()
+    {
+        return HddsError::HddsInvalidArgument;
+    }
+    // Only a service endpoint carries framed samples: any other reader is refused.
+    if !is_service_reader(reader.cast::<c_void>()) {
+        return HddsError::HddsInvalidArgument;
+    }
+    let reader_ref = plain_reader(reader);
+    // The body is what the size gate measures: the framing is not user data.
+    let body_fits = move |payload: &BytePayload| -> Result<(), TooBig> {
+        match hdds::dds::service_frame::decode_frame(&payload.data) {
+            Some(sample) if sample.body.len() <= max_len => Ok(()),
+            Some(sample) => Err(TooBig {
+                len: sample.body.len(),
+                encapsulation_id: payload.encapsulation_id(),
+            }),
+            // Not a service frame: taken below and dropped, never reported.
+            None => Ok(()),
+        }
+    };
+    loop {
+        match reader_ref.take_if(body_fits) {
+            Ok(Ok(Some(payload))) => {
+                let Some(sample) = hdds::dds::service_frame::decode_frame(&payload.data) else {
+                    continue;
+                };
+                // Only the request and reply families are reported.
+                if !matches!(sample.family, HDDS_SVC_FAMILY_OOB | HDDS_SVC_FAMILY_IB16) {
+                    continue;
+                }
+                *len_out = sample.body.len();
+                std::ptr::copy_nonoverlapping(
+                    sample.body.as_ptr(),
+                    data_out.cast::<u8>(),
+                    sample.body.len(),
+                );
+                *family_out = sample.family;
+                if let Some(guid) = sample.related_guid {
+                    std::ptr::copy_nonoverlapping(guid.as_ptr(), related_guid_out, 16);
+                } else {
+                    std::ptr::write_bytes(related_guid_out, 0, 16);
+                }
+                *related_sn_out = sample.related_sn.map_or(0, |sn| sn as i64);
+                if let Some(prefix) = sample.ib16_prefix {
+                    std::ptr::copy_nonoverlapping(prefix.as_ptr(), ib16_out, 16);
+                } else {
+                    std::ptr::write_bytes(ib16_out, 0, 16);
+                }
+                return HddsError::HddsOk;
+            }
+            Ok(Ok(None)) => return HddsError::HddsNotFound,
+            Ok(Err(too_big)) => return report_too_big(too_big, len_out, std::ptr::null_mut()),
+            Err(hdds::api::Error::InvalidState(_)) => return HddsError::HddsInvalidState,
+            Err(_) => return HddsError::HddsOperationFailed,
+        }
+    }
+}
+
+/// The GUID of a writer's endpoint (16 bytes, the request writer's own
+/// identity or the reply writer's).
+///
+/// # Safety
+/// `writer` must be a live writer handle; `out` must be 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_writer_guid(writer: *mut HddsDataWriter, out: *mut u8) -> HddsError {
+    if writer.is_null() || out.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let writer_ref = &*writer.cast::<DataWriter<BytePayload>>();
+    match writer_ref.endpoint_guid_bytes() {
+        Some(guid) => {
+            std::ptr::copy_nonoverlapping(guid.as_ptr(), out, 16);
+            HddsError::HddsOk
+        }
+        None => HddsError::HddsNotFound,
+    }
+}
+
+/// The GUID of a reader's endpoint (16 bytes).
+///
+/// # Safety
+/// `reader` must be a live reader handle; `out` must be 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_reader_guid(reader: *mut HddsDataReader, out: *mut u8) -> HddsError {
+    if reader.is_null() || out.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    match on_reader!(&*reader.cast::<CReader>(), r => r.endpoint_guid_bytes()) {
+        Some(guid) => {
+            std::ptr::copy_nonoverlapping(guid.as_ptr(), out, 16);
+            HddsError::HddsOk
+        }
+        None => HddsError::HddsNotFound,
+    }
+}
+
 /// The body of `hdds_reader_take` / `hdds_reader_take_ex`;
 /// `encapsulation_id_out` may be NULL.
 ///
@@ -1666,6 +2344,21 @@ pub unsafe extern "C" fn hdds_reader_take_ex(
 /// # Safety
 /// Pointer contract of `hdds_reader_take_ex`, `encapsulation_id_out` NULL
 /// or valid.
+/// Take the next sample of either kind, as the plain bytes the C side hands
+/// out. A keyed sample's wire key is dropped here, so no taker sees it (the
+/// leak pin checks the bytes a taker gets are the bytes written).
+fn take_plain(
+    reader: &CReader,
+    fits: impl Fn(&BytePayload) -> Result<(), TooBig>,
+) -> hdds::api::Result<Result<Option<BytePayload>, TooBig>> {
+    match reader {
+        CReader::Plain(r) => r.take_if(fits),
+        CReader::Keyed(r) => r
+            .take_if(|sample: &KeyedBytePayload| fits(sample.plain()))
+            .map(|taken| taken.map(|sample| sample.map(KeyedBytePayload::into_plain))),
+    }
+}
+
 unsafe fn reader_take_into(
     reader: *mut HddsDataReader,
     data_out: *mut c_void,
@@ -1677,9 +2370,9 @@ unsafe fn reader_take_into(
         return HddsError::HddsInvalidArgument;
     }
 
-    let reader_ref = &*reader.cast::<DataReader<BytePayload>>();
+    let reader_ref = &*reader.cast::<CReader>();
 
-    match reader_ref.take_if(fits_in(max_len)) {
+    match take_plain(reader_ref, fits_in(max_len)) {
         Ok(Ok(Some(payload))) => {
             copy_payload_out(&payload, data_out, max_len, len_out, encapsulation_id_out)
         }
@@ -1792,8 +2485,7 @@ pub unsafe extern "C" fn hdds_reader_get_status_condition(
         return ptr::null();
     }
 
-    let reader_ref = &*reader.cast::<DataReader<BytePayload>>();
-    let condition = reader_ref.get_status_condition();
+    let condition = on_reader!(&*reader.cast::<CReader>(), r => r.get_status_condition());
     let raw = Arc::into_raw(condition.clone()) as *const HddsStatusCondition;
     status_registry_add_handle(raw, condition);
     raw
@@ -1846,6 +2538,23 @@ pub unsafe extern "C" fn hdds_guard_condition_set_trigger(
         return;
     };
     guard.set_trigger_value(active);
+}
+
+/// Clear a guard condition's trigger and return the value it held, in one
+/// atomic exchange: a raise lands either before the exchange (and is returned)
+/// or after it (and stays for the next take), and when several callers take one
+/// raise, exactly one of them gets it.
+///
+/// # Safety
+/// - `condition` must be a valid handle from `hdds_guard_condition_create`.
+#[no_mangle]
+pub unsafe extern "C" fn hdds_guard_condition_take_trigger(
+    condition: *const HddsGuardCondition,
+) -> bool {
+    let Some(guard) = guard_registry_clone(condition) else {
+        return false;
+    };
+    guard.take_trigger_value()
 }
 
 /// Read a guard condition's current trigger value without modifying it.
@@ -2311,6 +3020,74 @@ pub unsafe extern "C" fn hdds_rmw_context_create_reader_with_qos(
     }
 }
 
+/// `hdds_rmw_context_create_writer_with_qos` for a service request or reply
+/// writer (its samples are service frames).
+///
+/// # Safety
+/// Caller must ensure all pointer arguments are valid or NULL.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_context_create_service_writer_with_qos(
+    ctx: *mut HddsRmwContext,
+    topic_name: *const c_char,
+    qos: *const HddsQoS,
+    out_writer: *mut *mut HddsDataWriter,
+) -> HddsError {
+    if ctx.is_null() || topic_name.is_null() || out_writer.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return HddsError::HddsInvalidArgument;
+    };
+    let qos_ref = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
+    match ctx_ref.create_service_writer_raw_with_qos(topic_str, &qos_ref) {
+        Ok(writer_ptr) => {
+            out_writer.write(writer_ptr.cast::<HddsDataWriter>());
+            HddsError::HddsOk
+        }
+        Err(err) => map_api_error(err),
+    }
+}
+
+/// `hdds_rmw_context_create_reader_with_qos` for a service request or reply
+/// reader.
+///
+/// # Safety
+/// Caller must ensure all pointer arguments are valid or NULL.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_context_create_service_reader_with_qos(
+    ctx: *mut HddsRmwContext,
+    topic_name: *const c_char,
+    qos: *const HddsQoS,
+    out_reader: *mut *mut HddsDataReader,
+) -> HddsError {
+    if ctx.is_null() || topic_name.is_null() || out_reader.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+    let Ok(topic_str) = CStr::from_ptr(topic_name).to_str() else {
+        return HddsError::HddsInvalidArgument;
+    };
+    let qos_ref = if qos.is_null() {
+        QoS::default()
+    } else {
+        (*qos.cast::<QoS>()).clone()
+    };
+    let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
+    match ctx_ref.create_service_reader_raw_with_qos(topic_str, &qos_ref) {
+        Ok(reader_ptr) => {
+            out_reader.write(reader_ptr.cast::<HddsDataReader>());
+            HddsError::HddsOk
+        }
+        Err(err) => map_api_error(err),
+    }
+}
+
 /// Destroy a DataReader created via the rmw context.
 ///
 /// # Safety
@@ -2397,10 +3174,11 @@ pub unsafe extern "C" fn hdds_rmw_context_create_writer_with_qos(
 /// Caller must ensure all pointer arguments are valid or NULL.
 #[cfg(feature = "rmw")]
 #[no_mangle]
-pub unsafe extern "C" fn hdds_rmw_context_bind_topic_type(
+pub unsafe extern "C" fn hdds_rmw_context_bind_topic_type_with_hash(
     ctx: *mut HddsRmwContext,
     topic_name: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
 ) -> HddsError {
     if ctx.is_null() || topic_name.is_null() || type_support.is_null() {
         return HddsError::HddsInvalidArgument;
@@ -2410,13 +3188,31 @@ pub unsafe extern "C" fn hdds_rmw_context_bind_topic_type(
         return HddsError::HddsInvalidArgument;
     };
 
+    let hash = ros_type_hash_from_ffi(type_hash);
     let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
-    match ctx_ref.bind_topic_type(topic_str, type_support) {
+    match ctx_ref.bind_topic_type(topic_str, type_support, hash.as_ref()) {
         Ok(()) => HddsError::HddsOk,
+        Err(err) if is_cpp_typesupport(type_support) => walk_error_code(type_support, err),
         Err(ApiError::Config(_)) => HddsError::HddsOk,
         Err(ApiError::Unsupported) => HddsError::HddsOk,
         Err(err) => map_api_error(err),
     }
+}
+
+/// Bind a topic to a type support, without a type hash.
+///
+/// Equivalent to `hdds_rmw_context_bind_topic_type_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `hdds_rmw_context_bind_topic_type_with_hash`.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_context_bind_topic_type(
+    ctx: *mut HddsRmwContext,
+    topic_name: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+) -> HddsError {
+    hdds_rmw_context_bind_topic_type_with_hash(ctx, topic_name, type_support, std::ptr::null())
 }
 ///
 /// # Safety
@@ -2504,12 +3300,13 @@ pub unsafe extern "C" fn hdds_rmw_context_unregister_node(
 /// Caller must ensure all pointer arguments are valid or NULL.
 #[cfg(feature = "rmw")]
 #[no_mangle]
-pub unsafe extern "C" fn hdds_rmw_context_register_publisher_endpoint(
+pub unsafe extern "C" fn hdds_rmw_context_register_publisher_endpoint_with_hash(
     ctx: *mut HddsRmwContext,
     node_name: *const c_char,
     node_namespace: *const c_char,
     topic_name: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
     endpoint_gid: *const u8,
     qos_profile: *const HddsRmwQosProfile,
 ) -> HddsError {
@@ -2537,12 +3334,14 @@ pub unsafe extern "C" fn hdds_rmw_context_register_publisher_endpoint(
         hdds::rmw::graph::EndpointQos::from(*qos_profile)
     };
 
+    let hash = ros_type_hash_from_ffi(type_hash);
     let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
     match ctx_ref.register_publisher_endpoint(
         name_str,
         namespace_str,
         topic_str,
         type_support,
+        hash.as_ref(),
         gid,
         qos,
     ) {
@@ -2551,6 +3350,35 @@ pub unsafe extern "C" fn hdds_rmw_context_register_publisher_endpoint(
         Err(ApiError::Unsupported) => HddsError::HddsOk,
         Err(err) => map_api_error(err),
     }
+}
+
+/// Register a publisher endpoint, without a type hash.
+///
+/// Equivalent to `hdds_rmw_context_register_publisher_endpoint_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `hdds_rmw_context_register_publisher_endpoint_with_hash`.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_context_register_publisher_endpoint(
+    ctx: *mut HddsRmwContext,
+    node_name: *const c_char,
+    node_namespace: *const c_char,
+    topic_name: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+    endpoint_gid: *const u8,
+    qos_profile: *const HddsRmwQosProfile,
+) -> HddsError {
+    hdds_rmw_context_register_publisher_endpoint_with_hash(
+        ctx,
+        node_name,
+        node_namespace,
+        topic_name,
+        type_support,
+        std::ptr::null(),
+        endpoint_gid,
+        qos_profile,
+    )
 }
 ///
 /// # Safety
@@ -2591,12 +3419,13 @@ pub unsafe extern "C" fn hdds_rmw_context_unregister_publisher_endpoint(
 /// Caller must ensure all pointer arguments are valid or NULL.
 #[cfg(feature = "rmw")]
 #[no_mangle]
-pub unsafe extern "C" fn hdds_rmw_context_register_subscription_endpoint(
+pub unsafe extern "C" fn hdds_rmw_context_register_subscription_endpoint_with_hash(
     ctx: *mut HddsRmwContext,
     node_name: *const c_char,
     node_namespace: *const c_char,
     topic_name: *const c_char,
     type_support: *const rosidl_message_type_support_t,
+    type_hash: *const HddsRosTypeHash,
     endpoint_gid: *const u8,
     qos_profile: *const HddsRmwQosProfile,
 ) -> HddsError {
@@ -2624,12 +3453,14 @@ pub unsafe extern "C" fn hdds_rmw_context_register_subscription_endpoint(
         hdds::rmw::graph::EndpointQos::from(*qos_profile)
     };
 
+    let hash = ros_type_hash_from_ffi(type_hash);
     let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
     match ctx_ref.register_subscription_endpoint(
         name_str,
         namespace_str,
         topic_str,
         type_support,
+        hash.as_ref(),
         gid,
         qos,
     ) {
@@ -2638,6 +3469,35 @@ pub unsafe extern "C" fn hdds_rmw_context_register_subscription_endpoint(
         Err(ApiError::Unsupported) => HddsError::HddsOk,
         Err(err) => map_api_error(err),
     }
+}
+
+/// Register a subscription endpoint, without a type hash.
+///
+/// Equivalent to `hdds_rmw_context_register_subscription_endpoint_with_hash` with a NULL hash.
+///
+/// # Safety
+/// Same requirements as `hdds_rmw_context_register_subscription_endpoint_with_hash`.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_context_register_subscription_endpoint(
+    ctx: *mut HddsRmwContext,
+    node_name: *const c_char,
+    node_namespace: *const c_char,
+    topic_name: *const c_char,
+    type_support: *const rosidl_message_type_support_t,
+    endpoint_gid: *const u8,
+    qos_profile: *const HddsRmwQosProfile,
+) -> HddsError {
+    hdds_rmw_context_register_subscription_endpoint_with_hash(
+        ctx,
+        node_name,
+        node_namespace,
+        topic_name,
+        type_support,
+        std::ptr::null(),
+        endpoint_gid,
+        qos_profile,
+    )
 }
 ///
 /// # Safety
@@ -2827,7 +3687,7 @@ pub unsafe extern "C" fn hdds_rmw_context_for_each_publisher_endpoint(
                 error = Some(HddsError::HddsInvalidArgument);
                 return;
             };
-            let type_name = normalize_ros_type_name(endpoint.type_name.as_str());
+            let type_name = rmw::ros_type_name_from_dds(endpoint.type_name.as_str());
             let Ok(type_cstr) = CString::new(type_name.as_str()) else {
                 error = Some(HddsError::HddsInvalidArgument);
                 return;
@@ -2901,7 +3761,7 @@ pub unsafe extern "C" fn hdds_rmw_context_for_each_subscription_endpoint(
                 error = Some(HddsError::HddsInvalidArgument);
                 return;
             };
-            let type_name = normalize_ros_type_name(endpoint.type_name.as_str());
+            let type_name = rmw::ros_type_name_from_dds(endpoint.type_name.as_str());
             let Ok(type_cstr) = CString::new(type_name.as_str()) else {
                 error = Some(HddsError::HddsInvalidArgument);
                 return;
@@ -3048,10 +3908,12 @@ pub unsafe extern "C" fn hdds_rmw_context_publish(
     }
 
     let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
+    // A C++ handle never takes the silent path: every refusal is reported.
+    let cpp = is_cpp_typesupport(type_support);
     let payload = match serialize_from_ros(type_support, ros_message) {
         Ok(p) => Some(p),
-        Err(ApiError::Config(_)) => None,
-        Err(err) => return map_api_error(err),
+        Err(ApiError::Config(_)) if !cpp => None,
+        Err(err) => return walk_error_code(type_support, err),
     };
 
     if let Some(payload) = payload {
@@ -3104,17 +3966,15 @@ pub unsafe extern "C" fn hdds_rmw_context_publish_with_codec(
     }
 }
 
-/// Try to read from SHM ring buffer for a topic (inter-process fast path).
+/// Retired. The rmw layer no longer keeps a shared-memory ring: same-host
+/// delivery is done by the transport core. The symbol stays for ABI
+/// compatibility; it reports no sample.
 ///
-/// Returns OK with `*len_out > 0` if data was read from SHM.
-/// Returns NOT_FOUND if no SHM data available (caller should fall back to RTPS).
-/// Returns OUT_OF_MEMORY when the next SHM message is longer than `max_len`,
-/// with its length in `*len_out`: nothing was consumed, so the caller grows
-/// its buffer to that length and calls again. A caller that falls back to
-/// RTPS instead leaves that message in the ring and gets OUT_OF_MEMORY again.
+/// Returns `HDDS_NOT_FOUND` and sets `*len_out` to 0 whenever the arguments
+/// are valid.
 ///
 /// # Safety
-/// - `ctx` must be a valid `HddsRmwContext`
+/// - `ctx` must be a valid `HddsRmwContext` or NULL (NULL is rejected)
 /// - `topic` must be a valid C string
 /// - `data_out` must point to a buffer of at least `max_len` bytes
 /// - `len_out` must be a valid pointer
@@ -3130,39 +3990,16 @@ pub unsafe extern "C" fn hdds_rmw_context_shm_try_take(
     if ctx.is_null() || topic.is_null() || data_out.is_null() || len_out.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-
-    let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
-    let topic_str = match CStr::from_ptr(topic).to_str() {
-        Ok(s) => s,
-        Err(_) => return HddsError::HddsInvalidArgument,
-    };
-
-    let buf = std::slice::from_raw_parts_mut(data_out.cast::<u8>(), max_len);
-    match ctx_ref.try_shm_take(topic_str, buf) {
-        Ok(Some(len)) => {
-            *len_out = len;
-            HddsError::HddsOk
-        }
-        Ok(None) => {
-            *len_out = 0;
-            HddsError::HddsNotFound
-        }
-        Err(needed) => {
-            *len_out = needed;
-            HddsError::HddsOutOfMemory
-        }
-    }
+    let _ = max_len;
+    *len_out = 0;
+    HddsError::HddsNotFound
 }
 
-/// Consume the next SHM message of `topic` that is longer than `max_len`,
-/// without copying it: the caller's buffer cannot hold it, so it is out of
-/// contract for that caller and must not stay at the head of the ring.
-/// Returns OK with `*len_out` set to its length when one was consumed, and
-/// NOT_FOUND when no SHM message is longer than `max_len`. A message that fits
-/// is never touched.
+/// Retired. See `hdds_rmw_context_shm_try_take`: no rmw-level ring exists, so
+/// nothing is ever consumed. Returns `HDDS_NOT_FOUND` and sets `*len_out` to 0.
 ///
 /// # Safety
-/// - `ctx` must be a valid `HddsRmwContext`
+/// - `ctx` must be a valid `HddsRmwContext` or NULL (NULL is rejected)
 /// - `topic` must be a valid C string
 /// - `len_out` must be a valid pointer
 #[cfg(feature = "rmw")]
@@ -3176,31 +4013,15 @@ pub unsafe extern "C" fn hdds_rmw_context_shm_skip_oversize(
     if ctx.is_null() || topic.is_null() || len_out.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-
-    let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
-    let topic_str = match CStr::from_ptr(topic).to_str() {
-        Ok(s) => s,
-        Err(_) => return HddsError::HddsInvalidArgument,
-    };
-
-    match ctx_ref.shm_skip_oversize(topic_str, max_len) {
-        Some(len) => {
-            *len_out = len;
-            HddsError::HddsOk
-        }
-        None => {
-            *len_out = 0;
-            HddsError::HddsNotFound
-        }
-    }
+    let _ = max_len;
+    *len_out = 0;
+    HddsError::HddsNotFound
 }
 
-/// Check if SHM data is available for a topic (non-blocking).
-///
-/// Returns `true` (1) if data is available, `false` (0) otherwise.
+/// Retired. See `hdds_rmw_context_shm_try_take`: always returns `false`.
 ///
 /// # Safety
-/// - `ctx` must be a valid `HddsRmwContext`
+/// - `ctx` must be a valid `HddsRmwContext` or NULL
 /// - `topic` must be a valid C string
 #[cfg(feature = "rmw")]
 #[no_mangle]
@@ -3208,16 +4029,8 @@ pub unsafe extern "C" fn hdds_rmw_context_shm_has_data(
     ctx: *mut HddsRmwContext,
     topic: *const c_char,
 ) -> bool {
-    if ctx.is_null() || topic.is_null() {
-        return false;
-    }
-
-    let ctx_ref = &*ctx.cast::<Arc<ForeignRmwContext>>();
-    let Ok(topic_str) = CStr::from_ptr(topic).to_str() else {
-        return false;
-    };
-
-    ctx_ref.shm_has_data(topic_str)
+    let _ = (ctx, topic);
+    false
 }
 ///
 /// # Safety
@@ -3554,6 +4367,59 @@ pub unsafe extern "C" fn hdds_rmw_waitset_detach_reader(
     }
 }
 
+/// Attach a guard condition to one rmw waitset.
+///
+/// Per-waitset counterpart of `hdds_rmw_context_attach_guard_condition`. The
+/// attachment stays until `hdds_rmw_waitset_detach_condition` is called with the
+/// returned key.
+///
+/// # Safety
+/// Caller must ensure all pointer arguments are valid or NULL.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_waitset_attach_guard_condition(
+    waitset: *mut HddsRmwWaitSet,
+    guard: *const HddsGuardCondition,
+    out_key: *mut u64,
+) -> HddsError {
+    if waitset.is_null() || guard.is_null() || out_key.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    let Some(guard_clone) = guard_registry_clone(guard) else {
+        return HddsError::HddsInvalidArgument;
+    };
+    let waitset_ref = &*waitset.cast::<ForeignRmwWaitSet>();
+    match waitset_ref.attach_guard(&guard_clone) {
+        Ok(key) => {
+            *out_key = key;
+            HddsError::HddsOk
+        }
+        Err(err) => map_api_error(err),
+    }
+}
+
+/// Detach a condition from one rmw waitset by the key its attach returned.
+///
+/// # Safety
+/// Caller must ensure all pointer arguments are valid or NULL.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_waitset_detach_condition(
+    waitset: *mut HddsRmwWaitSet,
+    key: u64,
+) -> HddsError {
+    if waitset.is_null() {
+        return HddsError::HddsInvalidArgument;
+    }
+
+    let waitset_ref = &*waitset.cast::<ForeignRmwWaitSet>();
+    match waitset_ref.detach_condition(key) {
+        Ok(()) => HddsError::HddsOk,
+        Err(err) => map_api_error(err),
+    }
+}
+
 /// Wait on an rmw waitset and report triggered readers and guard state.
 ///
 /// # Safety
@@ -3568,11 +4434,49 @@ pub unsafe extern "C" fn hdds_rmw_waitset_wait(
     out_len: *mut usize,
     out_guard_triggered: *mut bool,
 ) -> HddsError {
+    let mut guard_len = 0usize;
+    hdds_rmw_waitset_wait_guards(
+        waitset,
+        timeout_ns,
+        out_readers,
+        max_readers,
+        out_len,
+        out_guard_triggered,
+        std::ptr::null_mut(),
+        0,
+        &mut guard_len,
+    )
+}
+
+/// Wait on an rmw waitset and report what it woke: the triggered readers, the
+/// graph guard, and the keys of the attached guard conditions this wait woke.
+///
+/// A guard key the caller has no room for is not reported and its trigger is
+/// left as it is, so the next wait reports it again.
+///
+/// # Safety
+/// Caller must ensure all pointer arguments are valid or NULL.
+#[cfg(feature = "rmw")]
+#[no_mangle]
+pub unsafe extern "C" fn hdds_rmw_waitset_wait_guards(
+    waitset: *mut HddsRmwWaitSet,
+    timeout_ns: i64,
+    out_readers: *mut *mut HddsDataReader,
+    max_readers: usize,
+    out_len: *mut usize,
+    out_guard_triggered: *mut bool,
+    out_guard_keys: *mut u64,
+    max_guard_keys: usize,
+    out_guard_len: *mut usize,
+) -> HddsError {
     // Allow out_readers to be NULL when max_readers is 0 (no subscriptions case)
-    if waitset.is_null() || out_len.is_null() {
+    if waitset.is_null() || out_len.is_null() || out_guard_len.is_null() {
         return HddsError::HddsInvalidArgument;
     }
     if out_readers.is_null() && max_readers > 0 {
+        return HddsError::HddsInvalidArgument;
+    }
+    if out_guard_keys.is_null() && max_guard_keys > 0 {
         return HddsError::HddsInvalidArgument;
     }
 
@@ -3581,6 +4485,7 @@ pub unsafe extern "C" fn hdds_rmw_waitset_wait(
     }
 
     *out_len = 0;
+    *out_guard_len = 0;
 
     let waitset_ref = &*waitset.cast::<ForeignRmwWaitSet>();
     let timeout = if timeout_ns < 0 {
@@ -3592,24 +4497,46 @@ pub unsafe extern "C" fn hdds_rmw_waitset_wait(
         }
     };
 
-    let (readers, guard_hit) = match waitset_ref.wait(timeout) {
-        Ok(result) => result,
+    let report = match waitset_ref.wait_report(timeout) {
+        Ok(report) => report,
         Err(err) => return map_api_error(err),
     };
 
-    if readers.len() > max_readers {
+    if report.readers.len() > max_readers {
         return HddsError::HddsOperationFailed;
     }
 
-    for (idx, reader_ptr) in readers.iter().enumerate() {
+    for (idx, reader_ptr) in report.readers.iter().enumerate() {
         *out_readers.add(idx) = (*reader_ptr).cast::<HddsDataReader>() as *mut HddsDataReader;
     }
 
     if !out_guard_triggered.is_null() {
-        *out_guard_triggered = guard_hit;
+        *out_guard_triggered = report.graph;
     }
 
-    *out_len = readers.len();
+    let mut guard_count = 0usize;
+    let mut dropped = 0usize;
+    for key in &report.guards {
+        if guard_count >= max_guard_keys {
+            // A caller that offers no key room asked for readers and the graph
+            // flag only; its guards are not reported to it and are no surprise.
+            if max_guard_keys > 0 {
+                dropped += 1;
+            }
+            continue;
+        }
+        *out_guard_keys.add(guard_count) = *key;
+        guard_count += 1;
+    }
+    if dropped > 0 {
+        log::warn!(
+            "[rmw] wait woke {dropped} guard condition(s) the caller has no room for: \
+             they stay triggered for the next wait"
+        );
+    }
+
+    *out_guard_len = guard_count;
+    *out_len = report.readers.len();
     HddsError::HddsOk
 }
 
@@ -3706,8 +4633,7 @@ mod tests {
     use hdds::core::types::ROS_HASH_SIZE;
     #[cfg(feature = "xtypes")]
     use hdds::xtypes::{
-        rosidl_message_type_support_t, rosidl_type_hash_t,
-        rosidl_typesupport_introspection_c__MessageMember,
+        rosidl_message_type_support_t, rosidl_typesupport_introspection_c__MessageMember,
         rosidl_typesupport_introspection_c__MessageMembers,
     };
 
@@ -3726,21 +4652,18 @@ mod tests {
     #[cfg(feature = "xtypes")]
     const HASH_BYTES: [u8; ROS_HASH_SIZE] = hash_bytes();
 
+    /// The hash the caller copies from the distribution, handed over with the type support.
     #[cfg(feature = "xtypes")]
-    static HASH: rosidl_type_hash_t = rosidl_type_hash_t {
+    static HASH: HddsRosTypeHash = HddsRosTypeHash {
         version: 1,
         value: hash_bytes(),
     };
 
-    #[cfg(feature = "xtypes")]
-    unsafe extern "C" fn stub_hash(
-        _: *const rosidl_message_type_support_t,
-    ) -> *const rosidl_type_hash_t {
-        std::ptr::from_ref(&HASH)
-    }
-
     #[test]
     fn test_participant_create_destroy() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("test_participant").unwrap();
             let participant = hdds_participant_create(name.as_ptr());
@@ -3752,6 +4675,9 @@ mod tests {
     #[cfg(feature = "rmw")]
     #[test]
     fn test_rmw_context_graph_guard_wait() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("rmw_ctx_guard").unwrap();
             let ctx = hdds_rmw_context_create(name.as_ptr());
@@ -3803,6 +4729,9 @@ mod tests {
     #[cfg(feature = "rmw")]
     #[test]
     fn test_rmw_context_attach_reader_lifecycle() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let ctx_name = CString::new("rmw_ctx_reader").unwrap();
             let ctx = hdds_rmw_context_create(ctx_name.as_ptr());
@@ -3844,6 +4773,9 @@ mod tests {
     #[cfg(feature = "rmw")]
     #[test]
     fn test_rmw_waitset_basic_flow() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let ctx_name = CString::new("rmw_waitset_ctx").unwrap();
             let ctx = hdds_rmw_context_create(ctx_name.as_ptr());
@@ -3858,7 +4790,13 @@ mod tests {
             let waitset = hdds_rmw_waitset_create(ctx);
             assert!(!waitset.is_null());
 
+            // A wait set watches the graph guard when it was given it.
             let guard = hdds_rmw_context_graph_guard_condition(ctx);
+            let mut guard_key = 0u64;
+            assert_eq!(
+                hdds_rmw_waitset_attach_guard_condition(waitset, guard, &mut guard_key),
+                HddsError::HddsOk
+            );
             hdds_guard_condition_set_trigger(guard, true);
 
             let mut readers = [ptr::null_mut(); 4];
@@ -3892,6 +4830,9 @@ mod tests {
 
     #[test]
     fn test_participant_graph_guard_waitset_integration() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("graph_guard").unwrap();
             let participant = hdds_participant_create(name.as_ptr());
@@ -3936,6 +4877,9 @@ mod tests {
     #[test]
     #[cfg(feature = "xtypes")]
     fn test_register_type_support_and_hash() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let members_vec = vec![
                 rosidl_typesupport_introspection_c__MessageMember {
@@ -3995,9 +4939,6 @@ mod tests {
                 typesupport_identifier: b"rosidl_typesupport_introspection_c\0".as_ptr().cast(),
                 data: std::ptr::from_ref(&*descriptor).cast::<c_void>(),
                 func: None,
-                get_type_hash_func: Some(stub_hash),
-                get_type_description_func: None,
-                get_type_description_sources_func: None,
             }));
 
             let name = CString::new("ffi_register").unwrap();
@@ -4005,10 +4946,11 @@ mod tests {
             assert!(!participant.is_null());
 
             let mut handle: *const HddsTypeObject = ptr::null();
-            let err = hdds_participant_register_type_support(
+            let err = hdds_participant_register_type_support_with_hash(
                 participant,
                 0,
                 type_support,
+                std::ptr::from_ref(&HASH),
                 std::ptr::addr_of_mut!(handle),
             );
             assert_eq!(err, HddsError::HddsOk);
@@ -4040,6 +4982,9 @@ mod tests {
     #[test]
     #[cfg(feature = "xtypes")]
     fn jazzy_type_support_registers_through_the_plain_c_abi() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         /// The Jazzy C structs, declared by hand. `has_any_key_member_` sits
         /// where the pre-Jazzy layout declares `members_`.
         #[repr(C)]
@@ -4120,9 +5065,6 @@ mod tests {
                 typesupport_identifier: b"rosidl_typesupport_introspection_c\0".as_ptr().cast(),
                 data: std::ptr::from_ref(&*descriptor).cast::<c_void>(),
                 func: None,
-                get_type_hash_func: Some(stub_hash),
-                get_type_description_func: None,
-                get_type_description_sources_func: None,
             }));
 
             let name = CString::new("ffi_register_jazzy").unwrap();
@@ -4153,6 +5095,9 @@ mod tests {
 
     #[test]
     fn test_participant_create_null_name() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let participant = hdds_participant_create(ptr::null());
             assert!(participant.is_null());
@@ -4161,6 +5106,9 @@ mod tests {
 
     #[test]
     fn test_writer_reader_lifecycle() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             // Create participant
             let name = CString::new("test_participant_ffi").unwrap();
@@ -4190,6 +5138,9 @@ mod tests {
     /// by every creation path; one that set a list keeps it.
     #[test]
     fn a_c_writer_that_set_no_representation_offers_xcdr2() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("test_c_writer_representation").unwrap();
             let participant = hdds_participant_create_with_transport(
@@ -4240,6 +5191,9 @@ mod tests {
 
     #[test]
     fn test_writer_write_null_checks() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             // Test null writer
             let test_data = b"test";
@@ -4275,6 +5229,9 @@ mod tests {
     /// not just the getter/setter round trip.
     #[test]
     fn test_writer_write_blocks_for_its_qos_max_blocking_time() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("test_max_blocking_time_participant").unwrap();
             let participant = hdds_participant_create_with_transport(
@@ -4363,6 +5320,9 @@ mod tests {
     /// drives `ack_track` directly, with no real network race to win.
     #[test]
     fn test_writer_wait_for_acknowledgments_returns_ok_with_no_matched_reader() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("wait_for_ack_no_reader_c_test").unwrap();
             let participant = hdds_participant_create(name.as_ptr());
@@ -4402,6 +5362,9 @@ mod tests {
     /// match and write land in.
     #[test]
     fn test_writer_wait_for_acknowledgments_real_ack_path() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let writer_name = CString::new("wait_for_ack_real_c_writer").unwrap();
             let writer_participant = hdds_participant_create(writer_name.as_ptr());
@@ -4442,6 +5405,55 @@ mod tests {
             hdds_writer_destroy(writer);
             hdds_participant_destroy(writer_participant);
             hdds_participant_destroy(reader_participant);
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_creator_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// The path the probe takes through the C ABI: a reliable QoS with the XCDR
+    /// representation, the service creator, then a framed write.
+    #[test]
+    fn a_c_created_service_writer_accepts_a_framed_sample() {
+        let name = CString::new("service_creator_test").expect("name");
+        let topic = CString::new("rq/framing_add_twoRequest").expect("topic");
+        let type_name =
+            CString::new("example_interfaces::srv::dds_::AddTwoInts_Request_").expect("type");
+        unsafe {
+            let participant = hdds_participant_create(name.as_ptr());
+            assert!(!participant.is_null(), "participant");
+            let qos = crate::qos::hdds_qos_reliable();
+            let representation: [i16; 1] = [0];
+            assert_eq!(
+                crate::qos::hdds_qos_set_data_representation(qos, representation.as_ptr(), 1),
+                HddsError::HddsOk
+            );
+            let writer = hdds_writer_create_service_with_type(
+                participant,
+                topic.as_ptr(),
+                type_name.as_ptr(),
+                qos,
+            );
+            assert!(!writer.is_null(), "service writer");
+            let body: [u8; 3] = [0xde, 0xad, 0xbe];
+            let related_guid = [0x6b_u8; 16];
+            let ib16 = [0u8; 16];
+            let mut sn: i64 = 0;
+            let status = hdds_writer_write_svc(
+                writer,
+                body.as_ptr().cast::<c_void>(),
+                body.len(),
+                HDDS_SVC_FAMILY_OOB,
+                0,
+                related_guid.as_ptr(),
+                1,
+                ib16.as_ptr(),
+                &mut sn,
+            );
+            assert_eq!(status, HddsError::HddsOk, "hdds_writer_write_svc");
         }
     }
 }

@@ -122,7 +122,9 @@ pub(crate) fn encode_into_after<'a, T: DDS>(
     let buf = slot.buf();
     // An opaque reader's retained key header must not reduce the payload
     // size accepted before capture. The header is not serialized user data.
-    let max_size = MAX_SERIALIZED_SIZE + if T::captures_wire_identity() { 16 } else { 0 };
+    let max_size = MAX_SERIALIZED_SIZE
+        + if T::captures_wire_identity() { 16 } else { 0 }
+        + T::key_header_len();
     let mut size = buf.len().clamp(INITIAL_SIZE, max_size);
     let len = loop {
         if buf.len() < size {

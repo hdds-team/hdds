@@ -178,6 +178,15 @@ pub trait Subscriber: Send + Sync {
         false
     }
 
+    /// Whether this registration is a ROS 2 service endpoint. The router frames
+    /// a service DATA for it (`dds::service_frame`) and for no other
+    /// registration. Queried when the topic's subscriber list changes, never
+    /// per sample.
+    #[doc(hidden)]
+    fn service_endpoint(&self) -> bool {
+        false
+    }
+
     /// A GROUP writer departed, including writers on other topics of the
     /// same Publisher. Called only for ordered GROUP registrations, after
     /// departure proof is visible and outside the registry locks.
@@ -291,6 +300,7 @@ pub trait Subscriber: Send + Sync {
         seq: u64,
         data: &[u8],
         version: crate::dds::CdrVersion,
+        _encapsulation: Option<u16>,
         _key_hash: Option<[u8; 16]>,
         coherent_sn: Option<u64>,
         group_sn: Option<u64>,

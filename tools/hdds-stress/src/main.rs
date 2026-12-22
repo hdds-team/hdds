@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// HDDS stress testing tool
 #[derive(Parser, Debug)]
 #[command(name = "hdds-stress")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "Stress test HDDS with many topics/participants")]
 struct Args {
     #[command(subcommand)]

@@ -923,6 +923,17 @@ impl GuardCondition {
         }
     }
 
+    /// Read the trigger value and clear it in one atomic step.
+    ///
+    /// Returns the trigger as it was before the call and leaves it `false`.
+    /// When several threads take one trigger concurrently, exactly one of
+    /// them receives `true`; the others receive `false`. A caller that reads
+    /// with `get_trigger_value` and clears with `set_trigger_value` in two
+    /// steps can let more than one thread see the same `true`.
+    pub fn take_trigger_value(&self) -> bool {
+        self.trigger_value.swap(false, Ordering::SeqCst)
+    }
+
     fn notify_waitsets(&self) {
         if self.waitset_hook_count.load(Ordering::SeqCst) == 0 {
             return;
@@ -1027,3 +1038,49 @@ pub trait HasStatusCondition {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod trigger_take_tests {
+    use super::GuardCondition;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const ROUNDS: usize = 200_000;
+
+    #[test]
+    fn guard_trigger_is_taken_once_by_one_of_two_takers() {
+        let guard = Arc::new(GuardCondition::new());
+        let barrier = Arc::new(Barrier::new(3));
+        let takes = Arc::new(AtomicUsize::new(0));
+        let takers: Vec<_> = (0..2)
+            .map(|_| {
+                let guard = Arc::clone(&guard);
+                let barrier = Arc::clone(&barrier);
+                let takes = Arc::clone(&takes);
+                thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        barrier.wait();
+                        if guard.take_trigger_value() {
+                            takes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            guard.set_trigger_value(true);
+            barrier.wait();
+            barrier.wait();
+        }
+        for taker in takers {
+            taker.join().expect("taker thread");
+        }
+        assert_eq!(
+            takes.load(Ordering::SeqCst),
+            ROUNDS,
+            "each round's trigger was taken once"
+        );
+    }
+}

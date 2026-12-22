@@ -57,10 +57,13 @@ use std::io;
 use std::process;
 
 /// DDS domains used by HDDS's own long-running tools and services (39 for
-/// `hdds`, 70 for `hdds-gen`, 137 for `hdds-micro`). A test that binds one
-/// of these joins a live service's domain, so [`DOMAIN_POOL`] excludes
-/// every one of them. Kept sorted so the exclusion is easy to eyeball.
-pub const RESERVED_DOMAINS: &[u32] = &[39, 70, 137];
+/// `hdds`, 70 for `hdds-gen`, 137 for `hdds-micro`), and the numbers that other
+/// services on the developer's machines use, which no test may bind. A test
+/// that binds one of these joins a live service's domain, so [`DOMAIN_POOL`]
+/// excludes every one of them. Kept sorted so the exclusion is easy to eyeball.
+pub const RESERVED_DOMAINS: &[u32] = &[
+    23, 39, 46, 68, 70, 74, 96, 99, 134, 137, 153, 175, 183, 213, 219, 224, 244, 248,
+];
 
 /// Domains a still-existing test builds a real transport or participant on
 /// by literal number, because the number itself is the subject of that
@@ -75,6 +78,13 @@ pub const RESERVED_DOMAINS: &[u32] = &[39, 70, 137];
 /// renumbers one of the tests below should also remove the matching entry
 /// here, and whoever adds a new test that must pin a literal domain should
 /// add one.
+///
+/// That last sentence is enforced rather than hoped for:
+/// `no_test_pins_a_domain_the_pool_can_hand_out` reads this crate's own
+/// sources and fails on any `.domain_id(<literal>)` the pool can hand out.
+/// A list of call sites kept by hand is a list that falls behind the sources,
+/// and every call site it misses is an `AddrInUse` waiting for the pool to
+/// hand that number to a concurrent test.
 ///
 /// - `1`: `crates/hdds/tests/rtps_port_mapping.rs:184` builds a real
 ///   participant on domain 1 and asserts `d1.domain_id() == 1` plus the
@@ -584,6 +594,105 @@ mod tests {
     use std::sync::{mpsc, Arc, Barrier};
     use std::thread;
 
+    /// Collect every `.domain_id(<literal>)` written in this crate's own
+    /// sources, outside comments, as `(file, line, domain)`.
+    ///
+    /// Scanned from disk rather than kept as a list, because a list of
+    /// call sites is the thing that went stale: [`TEST_PINNED_DOMAINS`]
+    /// documents two of them and the sources hold several more.
+    fn literal_domain_call_sites() -> Vec<(String, usize, u32)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk(&root.join("src"), &mut files);
+        walk(&root.join("tests"), &mut files);
+
+        let mut sites = Vec::new();
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let shown = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            for (i, line) in text.lines().enumerate() {
+                // A doc example is not a running test.
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let mut rest = line;
+                while let Some(at) = rest.find(".domain_id(") {
+                    rest = &rest[at + ".domain_id(".len()..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() && rest[digits.len()..].starts_with(')') {
+                        if let Ok(domain) = digits.parse::<u32>() {
+                            sites.push((shown.clone(), i + 1, domain));
+                        }
+                    }
+                }
+            }
+        }
+        sites
+    }
+
+    /// A test that pins a domain by literal number must be a domain the pool
+    /// cannot hand out, or the pool will eventually give that same number to
+    /// a concurrent test and neither can bind.
+    ///
+    /// A literal is the one thing the lease mechanism cannot see: a
+    /// participant built on a literal domain takes the RTPS ports of
+    /// participant id 0 on it, and a fixture handed that same domain by the
+    /// pool then fails to bind its metatraffic unicast socket at all. The
+    /// failure surfaces as `AddrInUse` in whichever of the two lost the race,
+    /// so it reads as a defect in a test that is not the one at fault.
+    ///
+    /// Two ways to satisfy this: lease the domain (`unique_domain()`), which
+    /// is right whenever the test does not care WHICH domain it gets, or add
+    /// the number to [`TEST_PINNED_DOMAINS`] with a line saying why that
+    /// exact number is the subject of the test.
+    #[test]
+    fn no_test_pins_a_domain_the_pool_can_hand_out() {
+        let sites = literal_domain_call_sites();
+        // An empty scan is not evidence of absence: if the matcher broke,
+        // this test would pass forever while guarding nothing.
+        assert!(
+            sites.len() > 10,
+            "the source scan found only {} literal `.domain_id(N)` call sites, so it is \
+             matching nothing and guards nothing",
+            sites.len()
+        );
+        let pool: HashSet<u32> = DOMAIN_POOL.iter().copied().collect();
+        let mut clashes: Vec<String> = sites
+            .iter()
+            .filter(|(_, _, domain)| pool.contains(domain))
+            .map(|(file, line, domain)| format!("  {file}:{line} pins domain {domain}"))
+            .collect();
+        clashes.sort();
+        clashes.dedup();
+        assert!(
+            clashes.is_empty(),
+            "these call sites pin a domain the pool can hand out to a concurrent test, which \
+             is the AddrInUse collision this module exists to prevent:\n{}\n\nEither lease the \
+             domain with `unique_domain()`, or add the number to TEST_PINNED_DOMAINS with a \
+             line saying why that exact number is the subject of the test.",
+            clashes.join("\n")
+        );
+    }
+
     #[test]
     fn pool_never_contains_a_reserved_domain() {
         for domain in DOMAIN_POOL {
@@ -1034,6 +1143,23 @@ mod tests {
                 }
                 Err(e) => panic!("domain {domain} was not released by its SIGKILLed holder: {e}"),
             }
+        }
+    }
+
+    /// `unique_domain` never hands out a domain of `RESERVED_DOMAINS` (among them
+    /// 219 and 224, which other services use): every reserved number is out of the
+    /// pool, so no draw of a long run carries one. Each lease is dropped at once,
+    /// so the draws cycle through the whole pool.
+    #[test]
+    fn unique_domain_never_draws_a_reserved_domain() {
+        for _ in 0..(super::DOMAIN_POOL.len() * 2) {
+            let lease = super::unique_domain();
+            assert!(
+                !super::RESERVED_DOMAINS.contains(&lease.id()),
+                "drew reserved domain {}",
+                lease.id()
+            );
+            assert!(lease.id() != 219 && lease.id() != 224);
         }
     }
 }

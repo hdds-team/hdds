@@ -44,6 +44,27 @@ use std::net::TcpStream;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "--version" | "-V" => {
+                println!("hddsctl {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!("hddsctl {}", env!("CARGO_PKG_VERSION"));
+                println!();
+                println!("USAGE:");
+                println!("    hddsctl [ADDRESS]");
+                println!();
+                println!("ARGS:");
+                println!("    ADDRESS    telemetry server to read, host:port");
+                println!("               (default 127.0.0.1:4242)");
+                return;
+            }
+            _ => {}
+        }
+    }
+
     let addr = if args.len() > 1 {
         &args[1]
     } else {

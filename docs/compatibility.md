@@ -9,6 +9,7 @@ Pairing of `hdds` with the code generator:
 
 | hdds version | hddsgen version | CODEGEN_ABI | Notes |
 |---|---|---|---|
+| 1.5.1 | 2.0.0 or later | runtime provides 1 | Same pairing as 1.5.0 |
 | 1.5.0 | 2.0.0 or later | runtime provides 1 | A generator that emits the guard requires `>= 1`, see below |
 
 Toolchains and platforms:
@@ -19,7 +20,7 @@ Toolchains and platforms:
 | C++ SDK | C++17 | CMake 3.16 or later |
 | Python SDK | Python 3.9 or later | Pure Python, loads the native library at run time |
 | TypeScript SDK | Node.js 18 or later | |
-| ROS 2 (`rmw_hdds`) | Humble, Iron, Jazzy | Humble: ten-round RMW comparison on record (see [ROS 2 Performance](ros2/performance.md)). Iron, Jazzy: builds expected, no recorded run. See [ROS 2 integration](ros2-integration.md) |
+| ROS 2 (`rmw_hdds`) | Humble, Jazzy | Humble and Jazzy: built and tested by the per-distro gates, single-RMW and cross-RMW (see [ROS 2 integration](ros2-integration.md#what-was-tested)). Iron: not tested. `rmw_hdds`-only latency figures from Humble are in [ROS 2 Performance](ros2/performance.md) |
 
 Standards the `hdds` crate implements, as stated in the repository README:
 
@@ -100,4 +101,4 @@ Read from the tree by `scripts/check-compat-matrix.sh`, which fails when they
 stop matching this file:
 
 - `CODEGEN_ABI` in `crates/hdds/src/codegen.rs`: 1
-- workspace version in `Cargo.toml`: 1.5.0
+- workspace version in `Cargo.toml`: 1.5.1

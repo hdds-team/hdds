@@ -15,11 +15,11 @@ pub use indexring::{IndexEntry, IndexRing};
 pub(crate) use merger::DeliveryObserver;
 pub(crate) use merger::LocalDeliveryOrder;
 pub(crate) use merger::{
-    lock_replay_cohort, CoherentMember, CoherentReplay, CoherentReplayIdentity, CoherentResult,
+    framing_gate, mergers_freed, MergerWriter, NoRoom, ReaderDoor, ReaderId, RoomTimeout,
+    SampleGate, WriteDeadline, WriterInstances,
 };
 pub(crate) use merger::{
-    mergers_freed, MergerWriter, NoRoom, ReaderDoor, ReaderId, RoomTimeout, SampleGate,
-    WriteDeadline, WriterInstances,
+    lock_replay_cohort, CoherentMember, CoherentReplay, CoherentReplayIdentity, CoherentResult,
 };
 pub use merger::{MergerReader, SampleFilter, TopicMerger};
 pub(crate) use slabpool::Claim;

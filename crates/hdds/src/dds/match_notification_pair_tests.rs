@@ -558,6 +558,7 @@ fn writer(reg: &Arc<MatchNotificationRegistry>, qos: QoS) -> (MatchToken, Arc<Wr
         None,
         ShmPolicy::default(),
         None,
+        false,
     );
     (token, told)
 }
@@ -716,5 +717,123 @@ fn a_catch_up_leaves_a_reader_judged_live_alone() {
     assert!(
         !reg.judge_unrecorded_remote_reader(&catch_up),
         "a reader with a baseline on record is not judged again"
+    );
+}
+
+/// A service reader of this participant, as the rmw layer registers it.
+fn service_reader(reg: &Arc<MatchNotificationRegistry>, qos: QoS) -> MatchToken {
+    reg.register_reader_with_liveliness(
+        TOPIC.into(),
+        qos,
+        &DESC,
+        None,
+        |_, _, _, _, _| {},
+        None,
+        None,
+        None,
+        Arc::new(AtomicU64::new(u64::MAX)),
+        ShmPolicy::default(),
+        None,
+        true,
+    )
+}
+
+/// A service match is recorded with the wire family of its remote endpoint.
+/// A dispatch for a remote whose vendor is unknown has no family, so it adds
+/// no match; a remote of a known vendor is matched as before.
+#[test]
+fn a_service_match_without_a_known_wire_family_is_not_recorded() {
+    use crate::dds::service_frame::VENDOR_CYCLONE;
+
+    let (fsm, reg) = discovery(&[], true);
+    let token = service_reader(&reg, QoS::reliable());
+    let known = || SpdpData {
+        vendor_id: Some(VENDOR_CYCLONE),
+        ..spdp(REMOTE_PREFIX)
+    };
+    fsm.handle_spdp(known());
+    fsm.handle_spdp(spdp(OTHER_PREFIX));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    fsm.handle_spdp(known());
+    fsm.handle_spdp(spdp(OTHER_PREFIX));
+
+    let matched = writer_guid(REMOTE_PREFIX, 1);
+    let unknown = writer_guid(OTHER_PREFIX, 1);
+    fsm.handle_sedp(announcement(matched, QoS::reliable()));
+    fsm.handle_sedp(announcement(unknown, QoS::reliable()));
+    assert_eq!(
+        token.current_match_count(),
+        1,
+        "fixture: the remote of a known vendor is matched"
+    );
+
+    let endpoint = fsm
+        .current_endpoint(TOPIC, &unknown)
+        .expect("the remote writer is known");
+    let entry = reg.entry(token.id()).expect("the reader's entry");
+    reg.dispatch_match(&endpoint, &entry);
+    assert_eq!(
+        token.current_match_count(),
+        1,
+        "a remote without a known wire family adds no match"
+    );
+}
+
+/// A service endpoint resolves every same-host pairing to UDP: its frames
+/// are never carried over shared memory, whatever the peer advertises.
+#[test]
+fn a_same_host_service_pair_resolves_to_udp_not_shared_memory() {
+    use crate::dds::service_frame::VENDOR_EPROSIMA;
+    let qos = || QoS {
+        data_representation: vec![0x0002],
+        ..QoS::best_effort()
+    };
+    let (fsm, reg) = discovery(&[], true);
+    let known = || SpdpData {
+        vendor_id: Some(VENDOR_EPROSIMA),
+        ..spdp(REMOTE_PREFIX)
+    };
+    fsm.handle_spdp(known());
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    fsm.handle_spdp(known());
+    let register = |service: bool| {
+        reg.register_reader_with_liveliness(
+            TOPIC.into(),
+            qos(),
+            &DESC,
+            None,
+            |_, _, _, _, _| {},
+            None,
+            None,
+            None,
+            Arc::new(AtomicU64::new(u64::MAX)),
+            ShmPolicy::Prefer,
+            None,
+            service,
+        )
+    };
+    let service = register(true);
+    let plain = register(false);
+
+    let writer = writer_guid(REMOTE_PREFIX, 1);
+    let mut announced = announcement(writer, qos());
+    announced.shm_capability = Some(crate::transport::shm::format_shm_user_data());
+    fsm.handle_sedp(announced);
+
+    #[cfg(target_os = "linux")]
+    assert!(
+        matches!(
+            plain.transport_selection(&writer),
+            Some(TransportSelection::Shm { .. })
+        ),
+        "control: the same pairing of a plain reader resolves to shared memory: {:?}",
+        plain.transport_selection(&writer)
+    );
+    #[cfg(not(target_os = "linux"))]
+    let _ = &plain;
+    assert_eq!(
+        service.transport_selection(&writer),
+        Some(TransportSelection::Udp),
+        "a service reader's pairing stays on UDP"
     );
 }

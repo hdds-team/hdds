@@ -12,7 +12,7 @@ C SDK API/ABI compatibility policy applies from HDDS 1.4.0; see
 
 ```bash
 # Build from source
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 cargo build --release -p hdds-c
 
@@ -223,6 +223,9 @@ struct HddsDataReader *reader =
 
 hdds_qos_destroy(qos);
 ```
+
+These readers are not keyed. For a topic with `@key` members, create the reader with
+`hdds_reader_create_keyed`: see [Keyed Readers](#keyed-readers).
 
 ### Taking Data
 
@@ -536,8 +539,9 @@ free_app_state(&app);                    /* safe now */
 
 `ON_LIVELINESS_LOST` fires for a writer whose liveliness kind is
 MANUAL_BY_PARTICIPANT or MANUAL_BY_TOPIC when it fails to assert within its
-lease. `ON_SAMPLE_LOST` fires for samples the reader discards with no other
-record, such as the samples of a coherent set that can never be completed.
+lease. `ON_SAMPLE_LOST` fires when the reader counts samples as lost, such as a
+sequence gap a BEST_EFFORT reader passes or the samples of a coherent set
+that can never be completed.
 Matched statuses count every matching endpoint, including one of the same
 participant. A match that already exists when the listener is installed does
 not raise a callback: read the current state with
@@ -643,6 +647,9 @@ hdds_qos_destroy(reader_qos);
 hdds_reader_destroy(reader);
 hdds_subscriber_destroy(subscriber);
 ```
+
+For a keyed topic, `hdds_subscriber_create_reader_keyed(subscriber, "my/topic", type_name, qos)`
+creates the keyed reader from a subscriber; see [Keyed Readers](#keyed-readers).
 
 ## Logging
 
@@ -933,9 +940,135 @@ gcc -Wall -Wextra -O2 -I../hdds/sdk/c/include keyed_publisher.c \
     ../hdds/target/release/libhdds_c.a -lpthread -ldl -lm -o keyed_publisher
 ```
 
-The reader creates its DataReader with the same type name,
-`hdds_reader_create_with_type(participant, topic, "Temperature", qos)`, takes the bytes and
-decodes them with `temperature_decode_cdr2_le_alloc()` as in the typed example above.
+The reader of a keyed topic is created with `hdds_reader_create_keyed` (next section) and
+the type name `"Temperature"`. It takes the bytes with `hdds_reader_take` and decodes them
+with `temperature_decode_cdr2_le_alloc()` as in the typed example above.
+
+### Keyed Readers
+
+A reader created with `hdds_reader_create`, `hdds_reader_create_with_qos` or
+`hdds_reader_create_with_type` is not keyed: it keeps a single history for the whole topic,
+so with KEEP_LAST depth 1 a topic of several instances keeps one sample. When it knows the key
+of a sample (see the limit below), a keyed reader keeps the history per instance (KEEP_LAST
+depth 1 delivers every instance), and its samples carry the key of the writer they come from. Three functions create one:
+
+```c
+struct HddsDataReader *hdds_reader_create_keyed(
+    struct HddsParticipant *participant, const char *topic_name,
+    const char *type_name, const struct HddsQoS *qos);
+
+struct HddsDataReader *hdds_subscriber_create_reader_keyed(
+    struct HddsSubscriber *subscriber, const char *topic_name,
+    const char *type_name, const struct HddsQoS *qos);
+
+struct HddsDataReader *hdds_reader_create_keyed_with_type(
+    struct HddsParticipant *participant, const char *topic_name,
+    const char *type_name, const struct HddsTypeDescriptor *desc,
+    const struct HddsQoS *qos);
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `topic_name` | Topic name. NULL, or a string that is not valid UTF-8, returns NULL. |
+| `type_name` | A name that is not valid UTF-8 returns NULL. NULL or an empty string: `hdds_reader_create_keyed` and `hdds_subscriber_create_reader_keyed` adopt the type name of the topic, as `hdds_reader_create_with_qos` does; `hdds_reader_create_keyed_with_type` announces the name of the description. Otherwise the reader announces this name. |
+| `qos` | NULL for the default QoS. The QoS is copied; you may destroy it after the call. |
+| `desc` | `hdds_reader_create_keyed_with_type` only: a description from `hdds_type_builder_build`. NULL returns NULL. |
+
+All three return the reader, or NULL on failure. A NULL participant (or subscriber), a NULL
+`topic_name`, a NULL `desc` and a `topic_name` that is not valid UTF-8 return NULL without a
+log line. A `type_name` that is not valid UTF-8, a description that cannot key a reader and a
+failure of the creation itself are logged. Destroy the reader with
+`hdds_reader_destroy`, like any reader. There is no extensibility
+argument: a reader decodes each sample by its encapsulation, and the extensibility belongs to
+the writer's encoding. `hdds_reader_create_keyed_with_type` returns NULL, with the reason
+logged, when a non-NULL `desc` is not a struct, has no member marked as a key, or has a key that cannot
+be hashed. The reader keeps its own reference to the description.
+
+For the `Temperature` topic of the writer example above:
+
+```c
+struct HddsDataReader *reader =
+    hdds_reader_create_keyed(participant, "sensors/temperature", "Temperature", qos);
+```
+
+**Limit: only a reader created with a description reads the key from the sample body.**
+`hdds_reader_create_keyed_with_type` computes the key of a sample that arrives without
+`PID_KEY_HASH` from the sample body. `hdds_reader_create_keyed` and
+`hdds_subscriber_create_reader_keyed` have no description: they separate instances only when
+the writer sends `PID_KEY_HASH`. A sample without it is filed under a single instance, so
+the samples of every instance share one history (KEEP_LAST depth 1 then keeps one sample for
+all of them). For a topic that may be written by any implementation, create the reader with
+`hdds_reader_create_keyed_with_type`.
+
+**Describing the key at run time.** Build the description with the type builder and mark the
+key members:
+
+```c
+struct HddsTypeBuilder *b = hdds_type_builder_new("ShapeType");
+hdds_type_builder_add_string_field(b, "color");
+hdds_type_builder_add_field(b, "x", HDDS_PRIM_I32);
+hdds_type_builder_add_field(b, "y", HDDS_PRIM_I32);
+hdds_type_builder_add_field(b, "shapesize", HDDS_PRIM_I32);
+hdds_type_builder_mark_key(b, "color");
+hdds_type_builder_set_extensibility(b, HDDS_EXTENSIBILITY_APPENDABLE);
+struct HddsTypeDescriptor *desc = hdds_type_builder_build(b);   // consumes the builder
+
+struct HddsDataReader *reader =
+    hdds_reader_create_keyed_with_type(participant, "Square", NULL, desc, qos);
+hdds_type_descriptor_destroy(desc);
+```
+
+| Function | What it does |
+|----------|--------------|
+| `hdds_type_builder_mark_key(builder, name)` | Marks a field already added to the builder as a key member. The key is the marked members in declaration order. Returns `HDDS_INVALID_ARGUMENT` for a NULL argument, a name that is not valid UTF-8, a name that is not a field yet, or a field already marked. |
+| `hdds_type_builder_set_extensibility(builder, kind)` | Sets the extensibility of the type: `HDDS_EXTENSIBILITY_FINAL`, `HDDS_EXTENSIBILITY_APPENDABLE` or `HDDS_EXTENSIBILITY_MUTABLE`. Without a call the type is APPENDABLE. Returns `HDDS_INVALID_ARGUMENT` for a NULL builder or another value. |
+
+What the key extraction from a body covers, for a reader created from a description:
+
+- The encapsulation of the sample must be little-endian and agree with the extensibility of
+  the description (FINAL, APPENDABLE). A big-endian body, a MUTABLE body, an extensibility
+  that differs from the description's, or an encapsulation the reader does not know is
+  refused, never filed under a guessed key. A refused sample is acknowledged and not stored.
+- A description set to MUTABLE is accepted at creation, but the key path refuses every body
+  of a MUTABLE type: such a reader refuses every sample that carries no `PID_KEY_HASH`.
+- A dispose or unregister that carries no key hash names its instance from its serialized
+  key. That read is refused, among other cases, for an encapsulation the body path refuses (see
+  above), for a type with hash-assigned member ids (autoid HASH), for key members whose ids
+  are not in declaration order, for a key member that is not a primitive or a string, and for
+  trailing bytes after the key.
+
+**Instance handle and instance state.** `hdds_reader_take` and `hdds_reader_take_ex` accept a
+keyed reader and return the body only: the key is dropped, and they report neither the
+instance nor its state. A C caller reads them from the `HddsSampleInfo` filled by the
+condition-based functions, which accept a keyed reader: `hdds_reader_take_w_condition`,
+`hdds_reader_read_w_condition`, their `_ex` forms and their query-condition forms
+(`hdds_reader_take_w_query_condition` and the others). `info.INSTANCE_HANDLE` is the 16-byte
+key hash of the sample's instance (all zero for a keyless topic) and `info.INSTANCE_STATE` is
+one of `HDDS_INSTANCE_STATE_ALIVE`, `HDDS_INSTANCE_STATE_NOT_ALIVE_DISPOSED` and
+`HDDS_INSTANCE_STATE_NOT_ALIVE_NO_WRITERS`. A read condition that admits a NOT_ALIVE state also
+returns the transitions of an instance (a dispose, for example) as `HDDS_OK` with
+`*len_out == 0` and `info.VALID_DATA == false`; a query condition never returns a
+transition.
+
+```c
+struct HddsReadCondition *rc = hdds_create_read_condition(
+    reader, HDDS_SAMPLE_STATE_ANY, HDDS_VIEW_STATE_ANY, HDDS_INSTANCE_STATE_ANY);
+char buf[1024];
+uintptr_t len;
+struct HddsSampleInfo info;
+while (hdds_reader_take_w_condition(reader, rc, buf, sizeof(buf), &len, &info) == HDDS_OK) {
+    if (!info.VALID_DATA) {
+        // an instance changed state: info.INSTANCE_HANDLE names it, info.INSTANCE_STATE says how
+        continue;
+    }
+    // len bytes of the sample in buf, of the instance info.INSTANCE_HANDLE
+}
+hdds_read_condition_delete(rc);
+```
+
+Listeners (`hdds_reader_set_listener` and the other listener functions) and the status
+functions also work on a keyed reader; a listener receives the body, as `hdds_reader_take` does.
+`hdds_reader_take_svc` refuses a keyed reader (`HDDS_INVALID_ARGUMENT`).
 
 ## Complete Example
 

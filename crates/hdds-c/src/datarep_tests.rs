@@ -115,9 +115,7 @@ impl DataWriterListener<BytePayload> for WriterSeen {
 }
 
 unsafe fn c_reader_qos<'a>(reader: *mut HddsDataReader) -> &'a [u16] {
-    &(*reader.cast::<DataReader<BytePayload>>())
-        .qos()
-        .data_representation
+    &(unsafe { plain_reader(reader) }).qos().data_representation
 }
 
 /// Every C ABI reader creation path that takes no list requests XCDR2, the
@@ -126,6 +124,9 @@ unsafe fn c_reader_qos<'a>(reader: *mut HddsDataReader) -> &'a [u16] {
 /// participant (its SEDP PID_DATA_REPRESENTATION as parsed).
 #[test]
 fn a_c_reader_that_set_no_representation_requests_xcdr2() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let domain = unique_domain();
     unsafe {
         let participant = c_participant("c_reader_repr", domain.id());
@@ -416,6 +417,9 @@ const ALIGNED_XCDR2: [u8; 16] = [12, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0
 /// C reader with `hdds_dynamic_data_decode`.
 #[test]
 fn c_dynamic_data_travels_under_the_representation_it_is_encoded_in() {
+    let _domain_lock = crate::TEST_DOMAIN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let domain = unique_domain();
     unsafe {
         let (desc, body) = aligned_sample();

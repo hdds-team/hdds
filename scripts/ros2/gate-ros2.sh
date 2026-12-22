@@ -91,7 +91,7 @@ for distro in "${DISTROS[@]}"; do
     if [[ $rc -eq $SKIP_CODE ]]; then
         SKIPPED=$((SKIPPED + 1))
     elif [[ $rc -ne 0 ]]; then
-        echo "[gate-ros2] ${distro}: ${rc} case(s) failed"
+        echo "[gate-ros2] ${distro}: gate-ros2-pubsub.sh exited ${rc} (1 = a case failed, 2 = usage or internal error)"
         FAILED=$((FAILED + 1))
         RAN_CASES=$((RAN_CASES + 1))
     else

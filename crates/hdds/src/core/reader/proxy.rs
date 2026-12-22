@@ -287,10 +287,14 @@ impl ReliableReaderProxy {
     /// below them) are retained until the gap is filled. This is the core of
     /// the contiguous-prefix state machine: receiving {1,3} leaves low_mark=1
     /// and received_above={3}; a later DATA(2) advances low_mark to 3.
-    pub fn on_data(&mut self, seq: i64) {
+    /// `true` when the receipt is recorded (a duplicate included: it is covered
+    /// already); `false` when it is dropped at the out-of-order bound, so the
+    /// writer is not told of it (the caller steps its gate
+    /// only for a recorded receipt).
+    pub fn on_data(&mut self, seq: i64) -> bool {
         // Already covered by the contiguous prefix: pure duplicate, no-op.
         if seq <= self.low_mark {
-            return;
+            return true;
         }
         // Bound the out-of-order set. Past the cap we still take the contiguous
         // case (seq == low_mark + 1) but refuse to grow the hole-set further;
@@ -301,7 +305,7 @@ impl ReliableReaderProxy {
                 MAX_RECEIVED_ABOVE,
                 seq
             );
-            return;
+            return false;
         }
         self.received_above.insert(seq);
         let before = self.low_mark;
@@ -315,6 +319,7 @@ impl ReliableReaderProxy {
                 self.received_above.len()
             );
         }
+        true
     }
 
     /// Whether `seq` is still awaited: above the contiguous prefix and not

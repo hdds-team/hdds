@@ -375,7 +375,7 @@ All topic types must implement the `DDS` trait for CDR2 serialization.
 
 The IDL code generator `hddsgen` writes complete implementations. It is a
 separate repository: install it with
-`git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen`
+`git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen`
 (see the [hddsgen installation page](../tools/hdds-gen/installation.md)).
 
 ```idl

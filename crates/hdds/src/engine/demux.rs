@@ -143,6 +143,41 @@ pub trait NackFragHandler: Send + Sync {
 struct TopicSubscriber {
     subscriber: Arc<dyn Subscriber>,
     ordered_group: bool,
+    /// A ROS 2 service endpoint (`Subscriber::service_endpoint`), fixed at
+    /// registration.
+    service: bool,
+}
+
+/// What a service writer's DATA is delivered as to the service subscribers of
+/// its topic (`dds::service_frame`). Plain subscribers always get the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceDelivery<'a> {
+    /// No framing applies: every subscriber gets the body.
+    Body,
+    /// Service subscribers get this frame.
+    Frame(&'a [u8]),
+    /// Service subscribers are refused the sample: the writer has no recorded
+    /// framing, or its frame cannot be built. Counted as a delivery error.
+    Refused,
+}
+
+/// The payload one subscriber is handed: the body for a plain subscriber, the
+/// framing of `service` for a service subscriber. `None` refuses the sample
+/// for that subscriber only.
+#[inline]
+fn payload_for<'a>(
+    sub: &TopicSubscriber,
+    body: &'a [u8],
+    service: ServiceDelivery<'a>,
+) -> Option<&'a [u8]> {
+    if !sub.service {
+        return Some(body);
+    }
+    match service {
+        ServiceDelivery::Body => Some(body),
+        ServiceDelivery::Frame(frame) => Some(frame),
+        ServiceDelivery::Refused => None,
+    }
 }
 
 impl std::ops::Deref for TopicSubscriber {
@@ -159,6 +194,9 @@ pub struct Topic {
     pub(crate) type_name: Option<String>,
     subscribers: Vec<TopicSubscriber>,
     ordered_group: bool,
+    /// How many of `subscribers` are service endpoints: a DATA of this topic
+    /// consults service framing only while it is nonzero.
+    service_subscribers: usize,
 }
 
 impl Topic {
@@ -169,7 +207,15 @@ impl Topic {
             type_name,
             subscribers: Vec::new(),
             ordered_group: false,
+            service_subscribers: 0,
         }
+    }
+
+    /// Whether a service endpoint is registered on this topic.
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_service_subscriber(&self) -> bool {
+        self.service_subscribers != 0
     }
 
     #[must_use]
@@ -203,9 +249,12 @@ impl Topic {
         }
 
         self.ordered_group |= ordered_group;
+        let service = sub.service_endpoint();
+        self.service_subscribers += usize::from(service);
         self.subscribers.push(TopicSubscriber {
             subscriber: sub,
             ordered_group,
+            service,
         });
         true
     }
@@ -255,6 +304,11 @@ impl Topic {
             .subscribers
             .iter()
             .any(|subscriber| subscriber.ordered_group);
+        self.service_subscribers = self
+            .subscribers
+            .iter()
+            .filter(|subscriber| subscriber.service)
+            .count();
     }
 
     /// Deliver payload to all subscribers with panic isolation.
@@ -265,11 +319,29 @@ impl Topic {
     /// HOT PATH: Called for every DATA packet delivery.
     #[inline]
     pub fn deliver(&self, seq: u64, data: &[u8], version: crate::dds::CdrVersion) -> usize {
+        self.deliver_framed(seq, data, version, ServiceDelivery::Body)
+    }
+
+    /// [`Self::deliver`] with the service framing of the DATA: a service
+    /// subscriber gets `service`, a plain subscriber the body. Returns the
+    /// number of delivery errors, a refused service subscriber included.
+    #[inline]
+    pub(crate) fn deliver_framed<'a>(
+        &self,
+        seq: u64,
+        data: &'a [u8],
+        version: crate::dds::CdrVersion,
+        service: ServiceDelivery<'a>,
+    ) -> usize {
         let mut errors = 0;
 
         for sub in &self.subscribers {
+            let Some(payload) = payload_for(sub, data, service) else {
+                errors += 1;
+                continue;
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sub.on_data_with_version(&self.name, seq, data, version);
+                sub.on_data_with_version(&self.name, seq, payload, version);
             }));
 
             if result.is_err() {
@@ -360,28 +432,36 @@ impl Topic {
         errors
     }
 
-    /// Deliver a DATA value with its optional wire KeyHash and set tags.
+    /// Deliver a DATA value with its optional wire KeyHash and set tags, with
+    /// the service framing of the DATA (see [`Self::deliver_framed`]).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn deliver_keyed(
+    pub(crate) fn deliver_keyed_framed<'a>(
         &self,
         writer_guid: [u8; 16],
         seq: u64,
-        data: &[u8],
+        data: &'a [u8],
         version: crate::dds::CdrVersion,
+        encapsulation: Option<u16>,
         key_hash: Option<[u8; 16]>,
         coherent_sn: Option<u64>,
         group_sn: Option<u64>,
         publisher_entity_id: Option<[u8; 4]>,
+        service: ServiceDelivery<'a>,
     ) -> usize {
         let mut errors = 0;
         for sub in &self.subscribers {
+            let Some(payload) = payload_for(sub, data, service) else {
+                errors += 1;
+                continue;
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 sub.on_data_keyed(
                     &self.name,
                     writer_guid,
                     seq,
-                    data,
+                    payload,
                     version,
+                    encapsulation,
                     key_hash,
                     coherent_sn,
                     group_sn,
@@ -1287,6 +1367,15 @@ impl std::fmt::Debug for GroupArrivalStamp {
     }
 }
 
+/// The service framing of one remote writer (`service_frame`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServiceWireFamily {
+    /// `FAMILY_OOB` or `FAMILY_IB16`.
+    pub(crate) family: u8,
+    /// Whether the writer may carry its identity in PID 0x800f alone.
+    pub(crate) accepts_custom: bool,
+}
+
 pub struct TopicRegistry {
     /// The route of remote writers' departures behind their data
     /// (`engine::departures`), set once by the participant's discovery
@@ -1392,6 +1481,9 @@ pub struct TopicRegistry {
     /// (the overwhelming majority: any foreign vendor, and every HDDS 1.5.0+
     /// peer).
     legacy_key_hash_writers: RwLock<HashSet<[u8; 16]>>,
+    /// The service framing of each remote writer whose vendor this release
+    /// reads on a service topic (`register_writer_service_family`).
+    service_writer_families: RwLock<HashMap<[u8; 16], ServiceWireFamily>>,
     /// Whether `legacy_key_hash_writers` holds anything: one relaxed load
     /// keeps the lookup (and the inline-QoS re-scan it would otherwise gate)
     /// off the DATA hot path while no peer needs it.
@@ -1561,6 +1653,7 @@ impl TopicRegistry {
             writer_lifespans: RwLock::new(HashMap::new()),
             any_writer_lifespan: AtomicBool::new(false),
             legacy_key_hash_writers: RwLock::new(HashSet::new()),
+            service_writer_families: RwLock::new(HashMap::new()),
             any_legacy_key_hash_writer: AtomicBool::new(false),
             legacy_key_hash_instances: RwLock::new(HashMap::new()),
             legacy_key_hash_refused: AtomicU64::new(0),
@@ -2127,6 +2220,7 @@ impl TopicRegistry {
         )
         .remove(guid);
         self.forget_writer_legacy_key_hash(guid);
+        self.forget_writer_service_family(guid);
         self.forget_writer_ownership_strength(guid);
         recover_write(
             &self.writer_partitions,
@@ -3294,6 +3388,55 @@ impl TopicRegistry {
             "TopicRegistry::legacy_key_hash_writers.read()",
         )
         .contains(guid)
+    }
+
+    /// Record the service framing of remote writer `guid`, for the router. A
+    /// local service reader that matched the writer decides it
+    /// (`service_frame::family_of_vendor`, or OOB inside this participant).
+    /// `None` records nothing.
+    pub fn register_writer_service_family(
+        &self,
+        guid: [u8; 16],
+        family: Option<u8>,
+        accepts_custom: bool,
+    ) {
+        let mut writers = recover_write(
+            &self.service_writer_families,
+            "TopicRegistry::service_writer_families.write()",
+        );
+        match family {
+            Some(family) => {
+                writers.insert(
+                    guid,
+                    ServiceWireFamily {
+                        family,
+                        accepts_custom,
+                    },
+                );
+            }
+            None => {
+                writers.remove(&guid);
+            }
+        }
+    }
+
+    /// The service framing of remote writer `guid`, if recorded.
+    pub(crate) fn writer_service_family(&self, guid: &[u8; 16]) -> Option<ServiceWireFamily> {
+        recover_read(
+            &self.service_writer_families,
+            "TopicRegistry::service_writer_families.read()",
+        )
+        .get(guid)
+        .copied()
+    }
+
+    /// Drop the service framing of remote writer `guid` (its departure).
+    pub(crate) fn forget_writer_service_family(&self, guid: &[u8; 16]) {
+        recover_write(
+            &self.service_writer_families,
+            "TopicRegistry::service_writer_families.write()",
+        )
+        .remove(guid);
     }
 
     /// Forget a deleted writer behind the same data fence as its readers.
@@ -5525,8 +5668,8 @@ mod writer_retirement_tests {
         );
     }
 
-    /// P2 (round 3 review, finding 6): the recompute's snapshot of the
-    /// topic's remaining writers and its publish of the recomputed minimum
+    /// The recompute's snapshot of the topic's remaining writers and its
+    /// publish of the recomputed minimum
     /// are two different locks, taken one after the other. A registration
     /// landing in that window -- a NEW writer's SEDP, running on an
     /// entirely separate path with no lock shared with this scan --

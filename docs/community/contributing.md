@@ -57,7 +57,7 @@ cargo install cargo-watch cargo-nextest cargo-llvm-cov
 ### Clone and Build
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 
 # Build the default set: the engine, the tools and the SDK crates
@@ -82,7 +82,7 @@ Cargo examples. Install the code generator (`hddsgen` 2.0 or later, from the sep
 `hdds_gen` repository), generate the types, then run a sample:
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen
+git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen
 sdk/samples/scripts/generate.sh
 
 cd sdk/samples/01_basics/rust

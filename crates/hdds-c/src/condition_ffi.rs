@@ -42,7 +42,7 @@ use std::ptr;
 use std::slice;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hdds::api::{Participant, QoS};
+use hdds::api::{Participant, QoS, DDS};
 use hdds::dds::filter::{ContentFilter, FieldValue};
 use hdds::dds::{
     Condition, DataReader, Error as ApiError, FieldExtractor, InstanceState, InstanceStateMask,
@@ -53,9 +53,9 @@ use hdds::dynamic::{decode_dynamic_with_version, DynamicValue, TypeDescriptor};
 
 use crate::waitset::ForeignWaitSet;
 use crate::{
-    copy_payload_out, fits_in, reader_arc_from_handle, reader_into_handle, report_too_big,
-    BytePayload, HddsDataReader, HddsError, HddsParticipant, HddsQoS, HddsTypeDescriptor,
-    HddsWaitSet,
+    copy_payload_out, fits_in, on_reader, reader_arc_from_handle, reader_into_handle,
+    report_too_big, BytePayload, CReader, HddsDataReader, HddsError, HddsParticipant, HddsQoS,
+    HddsTypeDescriptor, HddsWaitSet, KeyedBytePayload, PlainSample,
 };
 
 // =============================================================================
@@ -676,11 +676,11 @@ pub unsafe extern "C" fn hdds_create_read_condition(
         return ptr::null_mut();
     }
     let reader = reader_arc_from_handle(reader);
-    match reader.create_readcondition(
+    match on_reader!(&*reader, r => r.create_readcondition(
         SampleStateMask::from_bits(sample_state_mask),
         ViewStateMask::from_bits(view_state_mask),
         InstanceStateMask::from_bits(instance_state_mask),
-    ) {
+    )) {
         Ok(condition) => {
             let raw = Arc::into_raw(condition.clone())
                 .cast_mut()
@@ -824,14 +824,30 @@ pub unsafe extern "C" fn hdds_create_query_condition(
     let extractor = dynamic_extractor(descriptor_arc(type_desc));
 
     let reader = reader_arc_from_handle(reader);
-    match reader.create_querycondition_with_fields(
-        SampleStateMask::from_bits(sample_state_mask),
-        ViewStateMask::from_bits(view_state_mask),
-        InstanceStateMask::from_bits(instance_state_mask),
-        query_str,
-        parameters,
-        extractor,
-    ) {
+    let made = match &*reader {
+        CReader::Plain(r) => r.create_querycondition_with_fields(
+            SampleStateMask::from_bits(sample_state_mask),
+            ViewStateMask::from_bits(view_state_mask),
+            InstanceStateMask::from_bits(instance_state_mask),
+            query_str,
+            parameters,
+            extractor,
+        ),
+        // A keyed reader's samples are KeyedBytePayload: the same field
+        // extractor reads the caller's bytes, which `plain()` lends.
+        CReader::Keyed(r) => {
+            let plain = Arc::clone(&extractor);
+            r.create_querycondition_with_fields(
+                SampleStateMask::from_bits(sample_state_mask),
+                ViewStateMask::from_bits(view_state_mask),
+                InstanceStateMask::from_bits(instance_state_mask),
+                query_str,
+                parameters,
+                Arc::new(move |sample: &KeyedBytePayload| plain(sample.plain())),
+            )
+        }
+    };
+    match made {
         Ok(condition) => {
             let raw = Arc::into_raw(condition.clone())
                 .cast_mut()
@@ -1023,7 +1039,7 @@ pub unsafe extern "C" fn hdds_reader_take_w_condition(
         return HddsError::HddsInvalidArgument;
     }
     take_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<ReadCondition>(),
         data_out,
         max_len,
@@ -1052,7 +1068,7 @@ pub unsafe extern "C" fn hdds_reader_take_w_query_condition(
         return HddsError::HddsInvalidArgument;
     }
     take_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<QueryCondition>(),
         data_out,
         max_len,
@@ -1089,7 +1105,7 @@ pub unsafe extern "C" fn hdds_reader_read_w_condition(
         return HddsError::HddsInvalidArgument;
     }
     read_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<ReadCondition>(),
         data_out,
         max_len,
@@ -1117,7 +1133,7 @@ pub unsafe extern "C" fn hdds_reader_read_w_query_condition(
         return HddsError::HddsInvalidArgument;
     }
     read_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<QueryCondition>(),
         data_out,
         max_len,
@@ -1154,7 +1170,7 @@ pub unsafe extern "C" fn hdds_reader_take_w_condition_ex(
         return HddsError::HddsInvalidArgument;
     }
     take_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<ReadCondition>(),
         data_out,
         max_len,
@@ -1189,7 +1205,7 @@ pub unsafe extern "C" fn hdds_reader_take_w_query_condition_ex(
         return HddsError::HddsInvalidArgument;
     }
     take_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<QueryCondition>(),
         data_out,
         max_len,
@@ -1223,7 +1239,7 @@ pub unsafe extern "C" fn hdds_reader_read_w_condition_ex(
         return HddsError::HddsInvalidArgument;
     }
     read_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<ReadCondition>(),
         data_out,
         max_len,
@@ -1258,7 +1274,7 @@ pub unsafe extern "C" fn hdds_reader_read_w_query_condition_ex(
         return HddsError::HddsInvalidArgument;
     }
     read_one(
-        &*reader.cast::<DataReader<BytePayload>>(),
+        &*reader.cast::<CReader>(),
         &*cond.cast::<QueryCondition>(),
         data_out,
         max_len,
@@ -1268,10 +1284,42 @@ pub unsafe extern "C" fn hdds_reader_read_w_query_condition_ex(
     )
 }
 
+/// Take one sample matching `condition`, from a reader of either kind.
+///
 /// # Safety
 /// Pointer contract of `hdds_reader_take_w_condition`.
 unsafe fn take_one(
-    reader: &DataReader<BytePayload>,
+    reader: &CReader,
+    condition: &ReadCondition,
+    data_out: *mut c_void,
+    max_len: usize,
+    len_out: *mut usize,
+    info_out: *mut HddsSampleInfo,
+    encapsulation_id_out: *mut u16,
+) -> HddsError {
+    on_reader!(reader, r => take_generic(r, condition, data_out, max_len, len_out, info_out, encapsulation_id_out))
+}
+
+/// Read one sample matching `condition`, from a reader of either kind.
+///
+/// # Safety
+/// Pointer contract of `hdds_reader_read_w_condition`.
+unsafe fn read_one(
+    reader: &CReader,
+    condition: &ReadCondition,
+    data_out: *mut c_void,
+    max_len: usize,
+    len_out: *mut usize,
+    info_out: *mut HddsSampleInfo,
+    encapsulation_id_out: *mut u16,
+) -> HddsError {
+    on_reader!(reader, r => read_generic(r, condition, data_out, max_len, len_out, info_out, encapsulation_id_out))
+}
+
+/// # Safety
+/// Pointer contract of `hdds_reader_take_w_condition`.
+unsafe fn take_generic<T: DDS + PlainSample + Clone>(
+    reader: &Arc<DataReader<T>>,
     condition: &ReadCondition,
     data_out: *mut c_void,
     max_len: usize,
@@ -1281,7 +1329,7 @@ unsafe fn take_one(
 ) -> HddsError {
     // The size check is part of the take (`take_w_condition_if`): a refused
     // sample is not removed, and no info is written for it.
-    match reader.take_w_condition_if(condition, 1, fits_in(max_len)) {
+    match reader.take_w_condition_if(condition, 1, |sample: &T| fits_in(max_len)(sample.plain())) {
         Ok(Ok(samples)) => match samples.into_iter().next() {
             None => HddsError::HddsNotFound,
             Some((data, info)) => {
@@ -1289,9 +1337,13 @@ unsafe fn take_one(
                     info_out.write(sample_info_out(&info));
                 }
                 match data {
-                    Some(payload) => {
-                        copy_payload_out(&payload, data_out, max_len, len_out, encapsulation_id_out)
-                    }
+                    Some(payload) => copy_payload_out(
+                        payload.plain(),
+                        data_out,
+                        max_len,
+                        len_out,
+                        encapsulation_id_out,
+                    ),
                     None => {
                         *len_out = 0;
                         if !encapsulation_id_out.is_null() {
@@ -1309,8 +1361,8 @@ unsafe fn take_one(
 
 /// # Safety
 /// Pointer contract of `hdds_reader_read_w_condition`.
-unsafe fn read_one(
-    reader: &DataReader<BytePayload>,
+unsafe fn read_generic<T: DDS + PlainSample + Clone>(
+    reader: &Arc<DataReader<T>>,
     condition: &ReadCondition,
     data_out: *mut c_void,
     max_len: usize,
@@ -1320,7 +1372,7 @@ unsafe fn read_one(
 ) -> HddsError {
     // The size check is part of the read (`read_w_condition_if`): a refused
     // sample is neither copied nor marked READ, so it stays unread.
-    match reader.read_w_condition_if(condition, 1, fits_in(max_len)) {
+    match reader.read_w_condition_if(condition, 1, |sample: &T| fits_in(max_len)(sample.plain())) {
         Ok(Ok(samples)) => match samples.into_iter().next() {
             None => HddsError::HddsNotFound,
             Some((data, info)) => {
@@ -1328,9 +1380,13 @@ unsafe fn read_one(
                     info_out.write(sample_info_out(&info));
                 }
                 match data {
-                    Some(payload) => {
-                        copy_payload_out(&payload, data_out, max_len, len_out, encapsulation_id_out)
-                    }
+                    Some(payload) => copy_payload_out(
+                        payload.plain(),
+                        data_out,
+                        max_len,
+                        len_out,
+                        encapsulation_id_out,
+                    ),
                     None => {
                         *len_out = 0;
                         if !encapsulation_id_out.is_null() {
@@ -1508,6 +1564,9 @@ mod tests {
     /// on a WaitSet, and a CFT reader that only sees matching samples.
     #[test]
     fn conditions_and_cft_on_an_intra_process_participant() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let name = CString::new("CondFfiTest").unwrap();
             let participant = hdds_participant_create_with_transport(

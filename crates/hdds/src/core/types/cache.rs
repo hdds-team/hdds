@@ -173,6 +173,10 @@ impl TypeCache {
 
     /// Convenience helper that builds a [`TypeObjectHandle`] from a ROS 2 type support handle.
     ///
+    /// `type_hash` is the RIHS hash the caller obtained for this type support (`None` when the
+    /// distribution exposes none). It is part of the cache key, so it must be the same value on
+    /// every call for a given type support.
+    ///
     /// # Safety
     ///
     /// The caller must ensure the pointer remains valid for the duration of the call and points to
@@ -181,8 +185,9 @@ impl TypeCache {
         &self,
         distro: Distro,
         type_support: *const crate::xtypes::rosidl_message_type_support_t,
+        type_hash: Option<&crate::xtypes::rosidl_type_hash_t>,
     ) -> Result<Arc<TypeObjectHandle>, RosidlError> {
-        let metadata = RosMessageMetadata::from_type_support(type_support)?;
+        let metadata = RosMessageMetadata::from_type_support_with_hash(type_support, type_hash)?;
         let hash = metadata.hash_value;
         let fqn = metadata.fqn.clone();
         let build_metadata = metadata.clone();

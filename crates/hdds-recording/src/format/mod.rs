@@ -134,7 +134,8 @@ impl Default for RecordingMetadata {
 pub enum OutputFormat {
     /// Native HDDS format (.hdds)
     Hdds,
-    /// MCAP format (.mcap) - requires feature
+    /// MCAP format (.mcap). The recorder never writes it; see
+    /// `convert_hdds_to_mcap`.
     Mcap,
 }
 

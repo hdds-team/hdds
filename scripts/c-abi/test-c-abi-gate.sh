@@ -70,7 +70,7 @@ expect_failure rpc-header-library-drift 'header functions missing from libhdds_c
     printf 'symbol\tall\thdds_future_addition\n'
 } >>"$tmp/additive.manifest"
 LC_ALL=C sort -u -o "$tmp/additive.manifest" "$tmp/additive.manifest"
-if LC_ALL=C comm -23 "$ROOT/scripts/c-abi/hdds-c-1.4.0-x86_64-linux.manifest" \
+if LC_ALL=C comm -23 "$ROOT/scripts/c-abi/hdds-c-1.5.0-x86_64-linux.manifest" \
     "$tmp/additive.manifest" | grep -q .; then
     printf 'FAIL: additive manifest rejected\n' >&2
     exit 1

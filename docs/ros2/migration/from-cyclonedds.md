@@ -81,12 +81,16 @@ export RUST_LOG=hdds=debug
 
 ## Code Changes
 
-### No Code Changes Required
+### Standard ROS 2 Code
 
-`rmw_hdds` implements the standard RMW interface:
+`rmw_hdds` implements the standard RMW interface, and the RMW is chosen at run
+time by `RMW_IMPLEMENTATION`, so code that uses only the standard ROS 2 APIs
+needs no source change to select it. The gate runs unmodified `rclcpp` and
+`rclpy` nodes (talker, listener, service server and client) on Humble and
+Jazzy; your own application has no recorded result, so test it. Code like this
+names no middleware:
 
 ```python
-# Works unchanged with HDDS
 import rclpy
 from std_msgs.msg import String
 
@@ -122,7 +126,7 @@ auto node = rclcpp::Node::make_shared("my_node");
 
 ## Performance Validation
 
-A measured RMW comparison over ten rounds is published in [ROS 2 Performance](../performance.md).
+A measurement of the RMW layer over ten rounds is published in [ROS 2 Performance](../performance.md).
 Measure the migrated application under
 identical conditions before drawing a performance conclusion.
 
@@ -161,7 +165,16 @@ export HDDS_DISCOVERY_PEERS=192.168.1.100:7410
 
 ## Mixed RMW Testing
 
-HDDS speaks standard RTPS; test the pairing with your own QoS:
+The cross-RMW gate runs `rmw_hdds` against `rmw_cyclonedds_cpp`, each node in
+its own container, on Humble and Jazzy, in both directions. It covers a talker
+and a listener on `/chatter` and on a renamed topic, an `add_two_ints` server
+on either side, service requests and replies of 64 KiB, one `rmw_hdds` server
+answering a `rmw_cyclonedds_cpp` client, and an `rmw_hdds` client whose server
+starts late. All of these passed. Your QoS settings, message types and the
+two-terminal setup below are not part of that gate.
+
+`ros2 node list` does not show a node that runs on the other middleware, on
+either side. `ros2 topic list` does show the remote topics.
 
 ```bash
 # Terminal 1: CycloneDDS

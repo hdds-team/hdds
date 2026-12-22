@@ -16,6 +16,10 @@ set -euo pipefail
 
 DISTRO="${ROS_DISTRO:?ROS_DISTRO not set}"
 PROFILE="${HDDS_RUST_PROFILE:-release}"
+: "${HDDS_TREE_IDENTITY:?HDDS_TREE_IDENTITY is not set (run scripts/ros2/gate-ros2-build.sh)}"
+# The identity file must never outlive the build that wrote it: a build that
+# fails or is interrupted from here on leaves none behind.
+rm -f /build/tree-identity
 SYMBOL_LIST="/hdds/tools/docker-ros2/symbols/${DISTRO}.txt"
 
 # ROS setup.bash reads unset variables; -u must be off while it runs.
@@ -52,21 +56,37 @@ colcon build \
     --install-base /build/ws/install \
     --cmake-args \
         "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}" \
+        "-DBUILD_TESTING=ON" \
         "-DHDDS_CARGO_TARGET_ROOT=/build/target" \
         "-DRMW_HDDS_CARGO_LOCKED=ON" \
         "-DRMW_HDDS_CARGO_OFFLINE=ON"
+
+# Unit tests registered with CTest by rmw_hdds run against the build just made.
+# --no-tests=error: an empty test set is a failure, never a silent pass.
+echo "[build-rmw] ctest rmw_hdds"
+if ! ctest --test-dir /build/ws/build/rmw_hdds --output-on-failure --no-tests=error; then
+    echo "[build-rmw] FAIL: rmw_hdds names test" >&2
+    exit 1
+fi
 
 # Gate-only probe package, built into the SAME workspace but a SEPARATE
 # package: it drives rmw entry points no stock ROS 2 node calls
 # (rmw_take_sequence), and it is never installed beside rmw_hdds nor shipped.
 # A probe that fails to build must fail the gate, not disappear from it.
-echo "[build-rmw] colcon build --packages-select hdds_ros2_probe"
+# shellcheck disable=SC1091
+source /hdds/tools/docker-ros2/in-container/probe-provenance.sh
+PROBE_HASH=$(probe_source_hash)
+echo "[build-rmw] colcon build --packages-select hdds_ros2_probe (sources ${PROBE_HASH:0:12})"
+# The build directory is named by the hash of the probe sources: a new source
+# set gets a new, empty build directory, so no object from an older source can
+# be reused (mtime-driven incremental builds are not evidence of content).
 colcon build \
     --packages-select hdds_ros2_probe \
-    --base-paths /hdds/tools/docker-ros2/probe \
-    --build-base /build/ws/build \
+    --base-paths "$PROBE_SRC" \
+    --build-base "/build/ws/build-probe-${PROBE_HASH}" \
     --install-base /build/ws/install \
     --cmake-args "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+record_probe_provenance "$PROBE_HASH"
 
 PROBE=/build/ws/install/hdds_ros2_probe/lib/hdds_ros2_probe/take_sequence_probe
 if [[ ! -x "$PROBE" ]]; then
@@ -117,4 +137,10 @@ LEAKED=$(grep -cE '^(hdds_|rmw_hdds_)' "$DEFINED" || true)
 echo "INTERNAL-SYMBOLS ${DISTRO} ${LEAKED} (informational: whole-archive link)"
 
 rm -f "$DEFINED" "$REQUIRED"
+
+# The identity is written only when every check above has passed.
+if [[ -z "$MISSING" ]]; then
+    printf '%s\n' "$HDDS_TREE_IDENTITY" > /build/tree-identity
+    exit 0
+fi
 [[ -z "$MISSING" ]]

@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use super::{decode_dynamic_with_version, DynamicValue, TypeDescriptor};
+use super::{decode_dynamic_with_version, DynamicValue, TypeDescriptor, TypeKind};
 use crate::dds::CdrVersion;
 
 /// Decode CDR bytes with a discovered [`TypeDescriptor`] and project to JSON.
@@ -40,9 +40,82 @@ pub fn cdr_to_json_dynamic_with_version(
     version: CdrVersion,
 ) -> Value {
     match decode_dynamic_with_version(cdr_bytes, descriptor, version) {
-        Ok(data) => dynamic_value_to_json(data.value()),
+        Ok(data) => dynamic_value_to_json_shaped(descriptor, data.value()),
         Err(_) => raw_cdr_to_json(cdr_bytes),
     }
+}
+
+/// Project a value onto JSON using its descriptor for the shape the value alone
+/// does not carry.
+///
+/// `DynamicValue::Array` is a flat `Vec`, so a multi-dimensional array loses its
+/// dimensions the moment it is projected without its type: `float m[2][3]` reads
+/// as a run of six numbers, and a consumer indexing row 1 silently gets element
+/// 3. The dimensions are in `ArrayDescriptor::dims` (DDS-XTypes v1.3 sec.
+/// 7.2.2.4.3) and every caller that decodes has the descriptor in hand, so the
+/// information exists and only has to stop being dropped here.
+///
+/// Anything whose shape the descriptor does not describe falls through to
+/// [`dynamic_value_to_json`]: a descriptor that disagrees with the value yields
+/// the flat projection rather than an invented structure.
+fn dynamic_value_to_json_shaped(descriptor: &TypeDescriptor, value: &DynamicValue) -> Value {
+    match (&descriptor.kind, value) {
+        (TypeKind::Nested(inner), _) => dynamic_value_to_json_shaped(inner, value),
+        (TypeKind::Struct(fields), DynamicValue::Struct(values)) => {
+            let mut obj = Map::new();
+            for (name, val) in values {
+                let projected = match fields.iter().find(|f| &f.name == name) {
+                    Some(field) => dynamic_value_to_json_shaped(&field.type_desc, val),
+                    None => dynamic_value_to_json(val),
+                };
+                obj.insert(name.clone(), projected);
+            }
+            Value::Object(obj)
+        }
+        (TypeKind::Array(arr), DynamicValue::Array(items)) => {
+            let projected: Vec<Value> = items
+                .iter()
+                .map(|v| dynamic_value_to_json_shaped(&arr.element_type, v))
+                .collect();
+            reshape_array(&projected, &arr.dims)
+        }
+        (TypeKind::Sequence(seq), DynamicValue::Sequence(items)) => Value::Array(
+            items
+                .iter()
+                .map(|v| dynamic_value_to_json_shaped(&seq.element_type, v))
+                .collect(),
+        ),
+        (TypeKind::Union(u), DynamicValue::Union(_, case_name, inner)) => {
+            match u.cases.iter().find(|c| &c.name == case_name) {
+                Some(case) => dynamic_value_to_json_shaped(&case.type_desc, inner),
+                None => dynamic_value_to_json(inner),
+            }
+        }
+        _ => dynamic_value_to_json(value),
+    }
+}
+
+/// Fold a flat run of elements into the nested shape `dims` declares.
+///
+/// Returns the flat array unchanged when the element count does not match the
+/// product of the dimensions: a disagreement between the payload and the
+/// declared shape must not be answered with a shape nobody sent.
+fn reshape_array(items: &[Value], dims: &[u32]) -> Value {
+    if dims.len() < 2 {
+        return Value::Array(items.to_vec());
+    }
+    let outer = dims[0] as usize;
+    let inner = &dims[1..];
+    let chunk: usize = inner.iter().map(|&d| d as usize).product();
+    if chunk == 0 || outer == 0 || items.len() != outer * chunk {
+        return Value::Array(items.to_vec());
+    }
+    Value::Array(
+        items
+            .chunks(chunk)
+            .map(|c| reshape_array(c, inner))
+            .collect(),
+    )
 }
 
 /// Project a [`DynamicValue`] onto JSON.
@@ -282,5 +355,97 @@ mod tests {
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// A multi-dimensional array keeps its shape in JSON.
+    ///
+    /// DDS-XTypes v1.3 sec. 7.2.2.4.3: an array's bounds are a sequence of
+    /// dimensions, and `ArrayDescriptor::dims` carries them. Flattening
+    /// `float m[2][3]` to six numbers is not a rounding of the shape, it is a
+    /// different value: a consumer reading row 1 gets element 3, and nothing in
+    /// the payload says the rows were ever 3 wide. The descriptor is in hand at
+    /// this entry point, so the information is available and must not be dropped.
+    #[test]
+    fn a_multi_dimensional_array_keeps_its_shape_in_json() {
+        use crate::dynamic::{
+            encode_dynamic, ArrayDescriptor, DynamicData, DynamicValue, FieldDescriptor,
+            PrimitiveKind, TypeKind,
+        };
+        let f32_type = Arc::new(TypeDescriptor::primitive("f32", PrimitiveKind::F32));
+        let descriptor = Arc::new(TypeDescriptor::struct_type(
+            "Matrix",
+            vec![FieldDescriptor::new(
+                "m",
+                Arc::new(TypeDescriptor::new(
+                    "float[2][3]",
+                    TypeKind::Array(ArrayDescriptor::multi_dim(f32_type, vec![2, 3])),
+                )),
+            )],
+        ));
+        // Wire produced by our own encoder, never hand-written bytes.
+        let sent = DynamicValue::Struct(std::collections::HashMap::from([(
+            "m".to_string(),
+            DynamicValue::Array((1..=6).map(|n| DynamicValue::F32(n as f32)).collect()),
+        )]));
+        let bytes = encode_dynamic(&DynamicData::from_value(&descriptor, sent).expect("sample"))
+            .expect("encode");
+
+        let got = cdr_to_json_dynamic(&bytes, &descriptor);
+        assert_eq!(
+            got,
+            json!({"m": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]}),
+            "a 2x3 array must project as 2 rows of 3, not as a flat run of 6"
+        );
+
+        // The shape must survive the XTypes wire, because that is the only path a
+        // discovered type takes: a descriptor built by hand in a test proves
+        // nothing about what a peer's TypeObject yields.
+        let object = crate::dynamic::type_descriptor_to_xtypes(&descriptor)
+            .expect("the descriptor must be expressible as a TypeObject");
+        let round = crate::dynamic::type_descriptor_from_xtypes(&object);
+        let dims = match &round.field("m").expect("field m").type_desc.kind {
+            TypeKind::Array(a) => a.dims.clone(),
+            other => panic!("m came back as {other:?}, not an array"),
+        };
+        assert_eq!(
+            dims,
+            vec![2, 3],
+            "the dimensions must survive the TypeObject"
+        );
+        assert_eq!(
+            cdr_to_json_dynamic(&bytes, &round),
+            json!({"m": [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]}),
+            "a type learnt from the wire must project with its shape too"
+        );
+    }
+
+    /// A payload that disagrees with the declared dimensions stays flat.
+    ///
+    /// Reshaping is only legitimate when the element count equals the product of
+    /// the dimensions. Answering a disagreement with a nested shape would invent
+    /// a structure nobody sent, which is worse than the flat projection it
+    /// replaces -- the caller can see six numbers and judge; it cannot see that
+    /// rows of three were manufactured.
+    #[test]
+    fn a_count_that_contradicts_the_declared_dimensions_is_not_reshaped() {
+        let five: Vec<Value> = (1..=5).map(|n| json!(n)).collect();
+        assert_eq!(
+            reshape_array(&five, &[2, 3]),
+            Value::Array(five.clone()),
+            "5 elements cannot be 2 rows of 3: keep them flat"
+        );
+        // A zero dimension must not divide, and must not panic.
+        assert_eq!(reshape_array(&five, &[0, 3]), Value::Array(five.clone()));
+        assert_eq!(reshape_array(&five, &[2, 0]), Value::Array(five.clone()));
+        // One dimension, or none, is already the flat form.
+        assert_eq!(reshape_array(&five, &[5]), Value::Array(five.clone()));
+        assert_eq!(reshape_array(&five, &[]), Value::Array(five.clone()));
+        // And the agreeing case still nests, including three deep.
+        let eight: Vec<Value> = (1..=8).map(|n| json!(n)).collect();
+        assert_eq!(
+            reshape_array(&eight, &[2, 2, 2]),
+            json!([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]),
+            "2x2x2 must nest three deep"
+        );
     }
 }

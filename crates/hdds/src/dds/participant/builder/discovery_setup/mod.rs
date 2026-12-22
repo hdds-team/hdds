@@ -447,6 +447,7 @@ pub(super) fn setup_discovery(
     let match_registry = Arc::new(
         crate::dds::match_notification::MatchNotificationRegistry::new(&discovery_fsm, guid.prefix),
     );
+    match_registry.set_router_registry(Arc::downgrade(&registry));
     discovery_fsm.register_listener(match_registry.clone());
     // Wired back into the FSM for inconsistent-type notifications
     // (DDS-XTypes v1.3 section 7.6.3.4.3). The FSM calls

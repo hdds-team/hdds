@@ -20,7 +20,7 @@ firewall). For a single-machine test, run both programs with
 ## Step 0: Build the C Library
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 make sdk-c        # same as: cargo build --release -p hdds-c
 ```

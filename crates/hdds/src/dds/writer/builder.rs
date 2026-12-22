@@ -167,6 +167,9 @@ pub struct WriterBuilder<T: DDS> {
     pub(super) participant: Option<Arc<crate::Participant>>,
     pub(super) domain_state: Option<Arc<DomainState>>,
     pub(super) serialized_keys: bool,
+    /// A ROS 2 service endpoint (`service_endpoint`): its samples are service
+    /// frames, and its matches are service pairings.
+    pub(super) service: bool,
     pub(super) type_name_override: Option<String>,
     pub(super) type_object_override: Option<CompleteTypeObject>,
     /// The writer has no type of its own and adopts the name its topic's
@@ -225,6 +228,7 @@ impl<T: DDS> WriterBuilder<T> {
             participant: None,
             domain_state: None,
             serialized_keys: false,
+            service: false,
             type_name_override: None,
             type_object_override: None,
             adopt_type_name: false,
@@ -259,6 +263,17 @@ impl<T: DDS> WriterBuilder<T> {
 
     pub(crate) fn with_participant(mut self, participant: Arc<crate::Participant>) -> Self {
         self.participant = Some(participant);
+        self
+    }
+
+    /// Mark this writer as a ROS 2 service endpoint (request or reply): its
+    /// samples are service frames (`service_frame`) and its matches are
+    /// service pairings. A writer on an `rq/` or `rr/` topic without this is
+    /// plain DDS. Used by the ROS 2 layer; not part of the DDS API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn service_endpoint(mut self) -> Self {
+        self.service = true;
         self
     }
 
@@ -365,7 +380,10 @@ impl<T: DDS> WriterBuilder<T> {
         self
     }
 
-    pub(crate) fn with_type_object_override(mut self, type_object: CompleteTypeObject) -> Self {
+    /// Supply the complete TypeObject of the endpoint's type (used by the ROS 2
+    /// layer to announce it). Not part of the DDS API.
+    #[doc(hidden)]
+    pub fn with_type_object_override(mut self, type_object: CompleteTypeObject) -> Self {
         self.type_object_override = Some(type_object);
         self
     }
@@ -417,6 +435,20 @@ impl<T: DDS> WriterBuilder<T> {
     }
 
     pub fn build(mut self) -> Result<DataWriter<T>> {
+        if self.service {
+            if let Some(reason) = crate::dds::service_frame::unsupported_service_qos(&self.qos) {
+                return Err(Error::InvalidQos(reason.into()));
+            }
+            // A service endpoint stays on UDP, so a policy that requires
+            // shared memory could never be met.
+            if self.effective_shm_policy() == crate::transport::shm::ShmPolicy::Require {
+                return Err(Error::Config(
+                    "a service endpoint does not use shared memory: ShmPolicy::Require \
+                     cannot be met"
+                        .into(),
+                ));
+            }
+        }
         // DATA_REPRESENTATION is resolved here, once, before anything reads
         // the QoS: the announcement, every verdict, `get_qos()` and every
         // encode see the one representation this writer offers
@@ -736,6 +768,10 @@ impl<T: DDS> WriterBuilder<T> {
                 ))
             })?;
         let frag_route = Arc::new(FragRouteProfile::new(default_fragment_size));
+        // The wire family each reader matched with, read by both nack handlers
+        // of a service writer; set below, once the writer has its match entry.
+        let recorded_family: Arc<std::sync::OnceLock<super::runtime::RecordedFamily>> =
+            Arc::default();
         let mut nack_handler_token = None;
         if let (Some(ref cache), Some(ref transport), Some(ref registry), Some(ref metrics)) = (
             &history_cache,
@@ -752,6 +788,7 @@ impl<T: DDS> WriterBuilder<T> {
                 transport.clone(),
                 metrics.clone(),
                 RetransmitCfg {
+                    service: self.service,
                     rtps_endpoint,
                     endpoint_registry: self.endpoint_registry.clone(),
                     canonical_encapsulation_kind: encapsulation_kind,
@@ -759,6 +796,7 @@ impl<T: DDS> WriterBuilder<T> {
                     frag_route: frag_route.clone(),
                     // Vendor resolution for dialect-correct ECS close repair.
                     discovery_fsm: self.discovery_fsm.clone(),
+                    recorded_family: Arc::clone(&recorded_family),
                 },
             ));
             let mut nack_ids = vec![registry.register_nack_handler(handler)];
@@ -772,6 +810,7 @@ impl<T: DDS> WriterBuilder<T> {
                     metrics.clone(),
                     ctx.writer_entity_id,
                     RetransmitCfg {
+                        service: self.service,
                         rtps_endpoint: Some(ctx),
                         endpoint_registry: self.endpoint_registry.clone(),
                         canonical_encapsulation_kind: encapsulation_kind,
@@ -781,6 +820,7 @@ impl<T: DDS> WriterBuilder<T> {
                         ack_track: Some(ack_track.clone()),
                         frag_route: frag_route.clone(),
                         discovery_fsm: self.discovery_fsm.clone(),
+                        recorded_family: Arc::clone(&recorded_family),
                     },
                 ));
                 nack_ids.push(registry.register_nack_frag_handler(frag_handler));
@@ -875,6 +915,9 @@ impl<T: DDS> WriterBuilder<T> {
                     && self.qos.presentation.ordered_access))
                 && self.publisher.is_some(),
         ));
+        if self.service {
+            merger.mark_service_writer();
+        }
 
         if matches!(
             self.qos.reliability,
@@ -924,12 +967,16 @@ impl<T: DDS> WriterBuilder<T> {
         // counters are preferred over process-wide statics, and
         // `WriterReplayState` can own them cheaply (five `AtomicU64`s, no
         // allocation).
-        let (replay_token, replay_state) = if matches!(
-            self.qos.durability,
-            super::super::qos::Durability::TransientLocal
-                | super::super::qos::Durability::Transient
-                | super::super::qos::Durability::Persistent
-        ) {
+        // A service writer has no replay: its QoS is VOLATILE
+        // (`unsupported_service_qos`), and a request or reply is never owed to
+        // a reader that matches later.
+        let (replay_token, replay_state) = if !self.service
+            && matches!(
+                self.qos.durability,
+                super::super::qos::Durability::TransientLocal
+                    | super::super::qos::Durability::Transient
+                    | super::super::qos::Durability::Persistent
+            ) {
             if let (Some(ref cache), Some(ref transport), Some(ref registry)) =
                 (&history_cache, &self.transport, &self.replay_registry)
             {
@@ -1583,6 +1630,7 @@ impl<T: DDS> WriterBuilder<T> {
                         inconsistent_cb,
                         self.effective_shm_policy(),
                         Some(Arc::clone(&shm_selected)),
+                        self.service,
                     );
                     // The writer's GUID, for the CryptoTokens addressed to
                     // it or by it (DDS Security v1.1 Sec.7.4.4.6.2-3).
@@ -1599,6 +1647,16 @@ impl<T: DDS> WriterBuilder<T> {
         } else {
             (None, None)
         };
+
+        // A service writer's repairs read the wire families its readers were
+        // matched with, through the writer's own match entry.
+        if let (true, Some(token)) = (self.service, match_token.as_ref()) {
+            let families = token.service_families();
+            let record: super::runtime::RecordedFamily = Arc::new(move |guid: &[u8; 16]| {
+                families.family_of(&crate::core::discovery::GUID::from_bytes(*guid))
+            });
+            let _ = recorded_family.set(record);
+        }
 
         // Register writer in domain state for intra-process auto-binding.
         // `match_status` (built above, ALWAYS `Some` when this writer
@@ -1754,6 +1812,7 @@ impl<T: DDS> WriterBuilder<T> {
             // Store inside the DataWriter via the optional field below.
             return Ok(DataWriter {
                 serialized_keys: self.serialized_keys,
+                service: self.service,
                 topic: self.topic,
                 qos: self.qos,
                 rtps_endpoint,
@@ -1816,6 +1875,7 @@ impl<T: DDS> WriterBuilder<T> {
 
         Ok(DataWriter {
             serialized_keys: self.serialized_keys,
+            service: self.service,
             topic: self.topic,
             qos: self.qos,
             rtps_endpoint,

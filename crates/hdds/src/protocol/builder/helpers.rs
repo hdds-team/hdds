@@ -701,13 +701,12 @@ impl StatusInfoKind {
 /// sample path keeps one mental model and one set of golden bytes).
 pub(super) fn build_inline_qos_for_dispose_coherent(
     topic: &str,
-    key_hash: &[u8; 16],
+    key_hash: Option<&[u8; 16]>,
     status_info: StatusInfoKind,
     coherent_sn: Option<u64>,
     group: Option<(u64, [u8; 4])>,
     group_tag: Option<&crate::protocol::group::GroupTag>,
 ) -> Vec<u8> {
-    use crate::protocol::discovery::constants::{PID_KEY_HASH, PID_STATUS_INFO};
     let group_sn = group.map(|(gsn, _)| gsn);
 
     let topic_bytes = topic.as_bytes();
@@ -748,7 +747,7 @@ pub(super) fn build_inline_qos_for_dispose_coherent(
         + group_sn.map_or(0, |_| 12)
         + publisher_entity_id.map_or(0, |_| 8)
         + group_tag.map_or(0, |_| 32)
-        + 20
+        + key_hash.map_or(0, |_| 20)
         + 8
         + 4;
     let mut qos = Vec::with_capacity(total_size);
@@ -765,35 +764,67 @@ pub(super) fn build_inline_qos_for_dispose_coherent(
     if let Some(sn) = coherent_sn {
         append_pid_coherent_set(&mut qos, sn);
     }
+    append_dispose_group_params(&mut qos, group_tag, group_sn, publisher_entity_id);
+
+    append_dispose_key_hash(&mut qos, key_hash);
+
+    append_dispose_status_info(&mut qos, status_info);
+
+    // PID_SENTINEL (0x0001)
+    qos.extend_from_slice(&0x0001u16.to_le_bytes());
+    qos.extend_from_slice(&0x0000u16.to_le_bytes());
+
+    qos
+}
+
+/// Appends the GROUP coherent-set parameters of a dispose/unregister inline QoS:
+/// the group coherent-set PID, PID_GROUP_ENTITY_ID and the group tag PIDs.
+fn append_dispose_group_params(
+    qos: &mut Vec<u8>,
+    group_tag: Option<&crate::protocol::group::GroupTag>,
+    group_sn: Option<u64>,
+    publisher_entity_id: Option<[u8; 4]>,
+) {
     // PID_GROUP_COHERENT_SET_HDDS (0x8030, HDDS vendor-specific), or in the
     // spec GROUP form the standard PID_GROUP_COHERENT_SET (0x0063).
     match group_tag {
         Some(tag) => {
             if let Some(first) = tag.set_first_gsn {
-                append_pid_spec_group_coherent_set(&mut qos, first);
+                append_pid_spec_group_coherent_set(qos, first);
             }
         }
         None => {
             if let Some(gsn) = group_sn {
-                append_pid_group_coherent_set(&mut qos, gsn);
+                append_pid_group_coherent_set(qos, gsn);
             }
         }
     }
     // PID_GROUP_ENTITY_ID (0x0053), RTPS v2.5 sec. 9.3.2.1
     if let Some(entity_id) = publisher_entity_id {
-        append_pid_group_entity_id(&mut qos, entity_id);
+        append_pid_group_entity_id(qos, entity_id);
     }
     // PID_GROUP_SEQ_NUM / PID_WRITER_GROUP_INFO: a lifecycle change of a
     // GROUP Publisher's writer is a CacheChange like a sample (Sec.8.7.5).
     if let Some(tag) = group_tag {
-        append_group_tag(&mut qos, tag);
+        append_group_tag(qos, tag);
     }
+}
 
-    // PID_KEY_HASH (0x0070) -- 16 bytes key hash
-    qos.extend_from_slice(&PID_KEY_HASH.to_le_bytes());
-    qos.extend_from_slice(&16u16.to_le_bytes());
-    qos.extend_from_slice(key_hash);
+/// Appends PID_KEY_HASH when a key hash is present.
+fn append_dispose_key_hash(qos: &mut Vec<u8>, key_hash: Option<&[u8; 16]>) {
+    use crate::protocol::discovery::constants::PID_KEY_HASH;
+    // PID_KEY_HASH (0x0070) -- 16 bytes key hash, absent under the key-only test
+    // switch.
+    if let Some(key_hash) = key_hash {
+        qos.extend_from_slice(&PID_KEY_HASH.to_le_bytes());
+        qos.extend_from_slice(&16u16.to_le_bytes());
+        qos.extend_from_slice(key_hash);
+    }
+}
 
+/// Appends PID_STATUS_INFO for a dispose/unregister lifecycle change.
+fn append_dispose_status_info(qos: &mut Vec<u8>, status_info: StatusInfoKind) {
+    use crate::protocol::discovery::constants::PID_STATUS_INFO;
     // PID_STATUS_INFO (0x0071) -- 4 bytes status
     //
     // PID_STATUS_INFO is a 4-octet array per DDS-RTPS v2.5 sec. 9.6.4.9
@@ -813,12 +844,6 @@ pub(super) fn build_inline_qos_for_dispose_coherent(
     qos.extend_from_slice(&PID_STATUS_INFO.to_le_bytes());
     qos.extend_from_slice(&4u16.to_le_bytes());
     qos.extend_from_slice(&u32::from(status_info).to_be_bytes());
-
-    // PID_SENTINEL (0x0001)
-    qos.extend_from_slice(&0x0001u16.to_le_bytes());
-    qos.extend_from_slice(&0x0000u16.to_le_bytes());
-
-    qos
 }
 
 /// The three readers of a datagram that are NOT the classifier

@@ -21,7 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdds::dds::{Participant, RawDataReader, TransportMode};
 use hdds::dynamic::json::{cdr_to_json_dynamic_with_version, raw_cdr_to_json};
-use hdds::dynamic::{type_descriptor_from_xtypes, TypeDescriptor};
+use hdds::dynamic::{type_descriptor_from_xtypes_checked, TypeDescriptor};
+use hdds::xtypes::CompleteTypeObject;
 
 use crate::config::SinkConfig;
 use crate::http::{InfluxError, InfluxHttpClient};
@@ -302,8 +303,18 @@ impl SinkRunner {
         match self.participant.discover_topics() {
             Ok(topics) => {
                 for topic in topics {
-                    if let Some(ref type_object) = topic.type_object {
-                        out.insert(topic.name.clone(), type_descriptor_from_xtypes(type_object));
+                    let Some(ref type_object) = topic.type_object else {
+                        continue;
+                    };
+                    match descriptor_for_decoding(type_object) {
+                        Some(descriptor) => {
+                            out.insert(topic.name.clone(), descriptor);
+                        }
+                        None => log::debug!(
+                            "topic {}: the announced type has no exact dynamic decoder here, \
+                             samples keep the raw-bytes form",
+                            topic.name
+                        ),
                     }
                 }
             }
@@ -317,10 +328,82 @@ impl SinkRunner {
     }
 }
 
+/// The descriptor this sink will decode a discovered topic's samples with,
+/// or `None` to keep the raw-bytes form.
+///
+/// The CHECKED conversion, because the TypeObject comes from a remote peer
+/// and the descriptor it yields is used to decode that peer's samples into
+/// points written to the database. The lossy conversion substitutes a live
+/// one-byte stand-in for a layout it cannot describe, which consumes a byte
+/// and shifts every member after it -- the sink would store numbers that look
+/// measured and are not. Raw bytes are a worse reading experience and an
+/// honest one.
+///
+/// A function of its own, rather than three lines inside the discovery loop,
+/// because the loop needs a live participant and a peer to run: this is the
+/// part a test can reach.
+fn descriptor_for_decoding(type_object: &CompleteTypeObject) -> Option<Arc<TypeDescriptor>> {
+    type_descriptor_from_xtypes_checked(type_object, None::<&hdds::dynamic::HashMapTypeRegistry>)
+}
+
 /// Wall-clock nanoseconds, for callers that record their own timestamps.
 pub fn now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdds::xtypes::{
+        CommonStructMember, CompleteMemberDetail, CompleteStructHeader, CompleteStructMember,
+        CompleteStructType, CompleteTypeDetail, EquivalenceHash, MemberFlag, StructTypeFlag,
+        TypeIdentifier,
+    };
+
+    fn holder(member: TypeIdentifier) -> CompleteTypeObject {
+        CompleteTypeObject::Struct(CompleteStructType {
+            struct_flags: StructTypeFlag::IS_FINAL,
+            header: CompleteStructHeader {
+                base_type: None,
+                detail: CompleteTypeDetail::new("Holder"),
+            },
+            member_seq: vec![CompleteStructMember {
+                common: CommonStructMember {
+                    member_id: 0,
+                    member_flags: MemberFlag::empty(),
+                    member_type_id: member,
+                },
+                detail: CompleteMemberDetail::new("m"),
+            }],
+        })
+    }
+
+    /// The sink decodes a REMOTE peer's samples with whatever this returns,
+    /// and writes the result to a database. A descriptor that does not
+    /// describe the wire would store numbers that look measured: a member
+    /// this sink cannot place consumes a byte and shifts every member after
+    /// it. So a type with any such member must keep the raw-bytes form.
+    ///
+    /// Reached directly, because the discovery loop around it needs a live
+    /// participant and a peer announcing a type.
+    #[test]
+    fn a_type_this_sink_cannot_place_exactly_keeps_the_raw_bytes_form() {
+        // A member announced by hash: the sink passes no registry, so its
+        // layout is unknown here.
+        assert!(
+            descriptor_for_decoding(&holder(TypeIdentifier::Complete(
+                EquivalenceHash::from_bytes([5; 14])
+            )))
+            .is_none(),
+            "an unresolvable member must not be decoded against"
+        );
+        // And the sink has not stopped decoding what it CAN place.
+        assert!(
+            descriptor_for_decoding(&holder(TypeIdentifier::TK_UINT32)).is_some(),
+            "a layout the sink can place exactly must still decode"
+        );
+    }
 }

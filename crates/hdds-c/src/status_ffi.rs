@@ -4,6 +4,7 @@
 //! Value-returning DDS status accessors.
 
 use super::*;
+use crate::{on_reader, CReader};
 
 /// Read subscription matched and reset its change counters.
 /// DDS v1.4 Sec.2.2.4.2.1: totals remain cumulative; changes are consumed
@@ -20,7 +21,7 @@ pub unsafe extern "C" fn hdds_reader_get_subscription_matched_status(
     if reader.is_null() || out_status.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-    let status = (&*reader.cast::<DataReader<BytePayload>>()).get_subscription_matched_status();
+    let status = on_reader!(&*reader.cast::<CReader>(), r => r.get_subscription_matched_status());
     out_status.write(HddsSubscriptionMatchedStatus {
         total_count: status.total_count,
         total_count_change: status.total_count_change,
@@ -71,7 +72,7 @@ pub unsafe extern "C" fn hdds_reader_get_requested_deadline_missed_status(
         return HddsError::HddsInvalidArgument;
     }
     let status =
-        (&*reader.cast::<DataReader<BytePayload>>()).get_requested_deadline_missed_status();
+        on_reader!(&*reader.cast::<CReader>(), r => r.get_requested_deadline_missed_status());
     out_status.write(HddsDeadlineMissedStatus {
         total_count: status.total_count,
         total_count_change: status.total_count_change,
@@ -118,7 +119,7 @@ pub unsafe extern "C" fn hdds_reader_get_requested_incompatible_qos_status(
         return HddsError::HddsInvalidArgument;
     }
     let status =
-        (&*reader.cast::<DataReader<BytePayload>>()).get_requested_incompatible_qos_status();
+        on_reader!(&*reader.cast::<CReader>(), r => r.get_requested_incompatible_qos_status());
     out_status.write(HddsIncompatibleQosStatus {
         total_count: status.total_count,
         total_count_change: status.total_count_change,
@@ -166,7 +167,7 @@ pub unsafe extern "C" fn hdds_reader_get_liveliness_changed_status(
     if reader.is_null() || out_status.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-    let status = (&*reader.cast::<DataReader<BytePayload>>()).get_liveliness_changed_status();
+    let status = on_reader!(&*reader.cast::<CReader>(), r => r.get_liveliness_changed_status());
     out_status.write(HddsLivelinessChangedStatus {
         alive_count: status.alive_count,
         alive_count_change: status.alive_count_change,
@@ -214,7 +215,7 @@ pub unsafe extern "C" fn hdds_reader_get_sample_lost_status(
     if reader.is_null() || out_status.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-    let status = (&*reader.cast::<DataReader<BytePayload>>()).get_sample_lost_status();
+    let status = on_reader!(&*reader.cast::<CReader>(), r => r.get_sample_lost_status());
     out_status.write(HddsSampleLostStatus {
         total_count: status.total_count,
         total_count_change: status.total_count_change,
@@ -237,7 +238,7 @@ pub unsafe extern "C" fn hdds_reader_get_sample_rejected_status(
     if reader.is_null() || out_status.is_null() {
         return HddsError::HddsInvalidArgument;
     }
-    let status = (&*reader.cast::<DataReader<BytePayload>>()).get_sample_rejected_status();
+    let status = on_reader!(&*reader.cast::<CReader>(), r => r.get_sample_rejected_status());
     out_status.write(HddsSampleRejectedStatus {
         total_count: status.total_count,
         total_count_change: status.total_count_change,

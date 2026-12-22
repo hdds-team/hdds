@@ -515,7 +515,7 @@ fn a_plain_peer_learned_after_the_form_was_prepared_still_gets_the_plain_form() 
     let (dust, dust_addr) = bind_capture();
     register_dust_reader(&fsm, &registry, topic, 0x52, dust_addr);
     writer
-        .send_packet_to_endpoints_classed(&transport, &legacy, None, Some(&plain))
+        .send_packet_to_endpoints_classed(&transport, &legacy, None, Some(&plain), None)
         .expect("send");
 
     assert_eq!(
@@ -623,6 +623,7 @@ fn an_acknack_repair_to_a_dust_reader_is_the_plain_form() {
         transport,
         Arc::new(ReliableMetrics::new()),
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(writer_ctx()),
             endpoint_registry: Some(reg),
             canonical_encapsulation_kind: 0x0007,
@@ -631,6 +632,7 @@ fn an_acknack_repair_to_a_dust_reader_is_the_plain_form() {
                 u16::try_from(builder::DEFAULT_FRAGMENT_SIZE).expect("fits u16"),
             )),
             discovery_fsm: Some(fsm),
+            recorded_family: Default::default(),
         },
     );
     let mut reader_prefix = [0u8; 12];
@@ -679,6 +681,7 @@ fn a_nack_frag_repair_to_a_dust_reader_is_the_plain_form() {
         Arc::new(ReliableMetrics::new()),
         super::coherent_dispose_tests::WRITER_EID,
         RetransmitCfg {
+            service: false,
             rtps_endpoint: Some(writer_ctx()),
             endpoint_registry: Some(reg),
             canonical_encapsulation_kind: 0x0007,
@@ -687,6 +690,7 @@ fn a_nack_frag_repair_to_a_dust_reader_is_the_plain_form() {
                 u16::try_from(builder::DEFAULT_FRAGMENT_SIZE).expect("fits u16"),
             )),
             discovery_fsm: Some(dust_fsm(0x56)),
+            recorded_family: Default::default(),
         },
     );
     handler.on_nack_frag(
@@ -855,6 +859,7 @@ fn legacy_forms_are_byte_identical_to_the_golden_bytes() {
             ctx,
             topic,
             &member,
+            false,
             (100, 200),
             legacy
         )),
@@ -866,6 +871,7 @@ fn legacy_forms_are_byte_identical_to_the_golden_bytes() {
             ctx,
             topic,
             &member,
+            false,
             (100, 200),
             GroupForm::Spec
         )),

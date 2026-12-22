@@ -27,7 +27,7 @@
 //! | `HDDS_QOS_PROFILE_PATH` | NO | parsed only |
 //! | `HDDS_CONFIG_FILE` | NO | parsed only |
 //! | `HDDS_DISCOVERY_PORT` | NO | parsed only |
-//! | `HDDS_SHM_DISABLE` | NO | parsed only |
+//! | `HDDS_SHM_DISABLE` | yes | `hdds::rmw::context::with_rmw_discovery_env` -> `ParticipantBuilder::shm_policy(ShmPolicy::Disable)` (`the_shm_switch_reaches_the_participant`) |
 //! | `HDDS_SECURITY_*` | NO | parsed only; no participant this adapter creates enables DDS-Security |
 //! | `ROS_SECURITY_ENABLE`, `ROS_SECURITY_ENCLAVE` | NO | parsed only |
 //!
@@ -46,7 +46,8 @@
 //! ## Discovery Configuration
 //! - `HDDS_DISCOVERY_PEERS`: Comma-separated list of static peers ("host:port,...")
 //! - `HDDS_INITIAL_PEERS`: Alias for HDDS_DISCOVERY_PEERS
-//! - `HDDS_MULTICAST_DISABLE`: "1"/"true" = unicast-only discovery. This is
+//! - `HDDS_MULTICAST_DISABLE`: "1", "true", "yes", "on", "disable" or
+//!   "disabled" (case-insensitive) = unicast-only discovery. This is
 //!   the mode the peer list exists for: a container network or a WAN segment
 //!   where SPDP multicast reaches nobody.
 //!
@@ -222,17 +223,17 @@ impl EnvConfig {
             .ok()
             .filter(|s| !s.is_empty());
 
-        // Check if multicast is disabled
-        let multicast_disable = env::var(ENV_MULTICAST_DISABLE)
-            .ok()
-            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        // Check if multicast is disabled (same truth table as the ROS 2 context)
+        let multicast_disable = hdds::rmw::context::env_switch(
+            ENV_MULTICAST_DISABLE,
+            env::var(ENV_MULTICAST_DISABLE).ok().as_deref(),
+        );
 
         // Check if shared memory is disabled
-        let shm_disable = env::var(ENV_SHM_DISABLE)
-            .ok()
-            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let shm_disable = hdds::rmw::context::env_switch(
+            ENV_SHM_DISABLE,
+            env::var(ENV_SHM_DISABLE).ok().as_deref(),
+        );
 
         // Custom discovery port
         let discovery_port = env::var(ENV_DISCOVERY_PORT)
@@ -567,5 +568,23 @@ mod tests {
 
         config.interface = Some("lo".to_string());
         assert!(config.is_custom());
+    }
+
+    /// "yes" and " On " are values the ROS 2 context applies; the environment
+    /// view must read them the same way, not only "1" and "true".
+    #[test]
+    fn env_config_reads_the_switches_like_the_ros_2_context() {
+        with_env(
+            "env_config::tests::env_config_reads_the_switches_like_the_ros_2_context",
+            &[
+                (ENV_MULTICAST_DISABLE, Some("yes")),
+                (ENV_SHM_DISABLE, Some(" On ")),
+            ],
+            || {
+                let config = EnvConfig::from_env();
+                assert!(config.is_multicast_disabled());
+                assert!(config.is_shm_disabled());
+            },
+        );
     }
 }

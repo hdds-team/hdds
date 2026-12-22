@@ -20,7 +20,7 @@ HDDS is a from-scratch implementation of the OMG DDS (Data Distribution Service)
 |---|---|---|
 | **SDKs** | Rust, C, C++, Python, TypeScript | Linux (tested); Windows: cross-built, test suites run on Windows 11 and under Wine, with known test-portability failures; macOS: tested natively on macOS 14 (x86_64), Apple Silicon not yet tested ([Linux](docs/getting-started/installation/linux.md) and [build from source](docs/getting-started/installation/from-source.md) guides) |
 | **Embedded** | Rust (`no_std`), C (FFI and header-only) | Intended: ESP32, ARM64; seL4 on Raspberry Pi 4 (see [Hardware Targets](#hardware-targets); no CI lane) |
-| **ROS 2** | rmw layer (C) | Humble (ten-round RMW comparison, see [ROS 2 Performance](docs/ros2/performance.md)); Iron, Jazzy: builds expected, no recorded run ([per-distro gate](tools/docker-ros2/README.md)) |
+| **ROS 2** | rmw layer (C) | Humble and Jazzy: built and tested by the [per-distro gate](tools/docker-ros2/README.md), including publish/subscribe and services against `rmw_fastrtps_cpp` and `rmw_cyclonedds_cpp`; `ros2 node list` does not show remote nodes (see [ROS 2 Integration](docs/ros2/index.md#compatibility)); Iron: not tested; RMW-layer measurement in [ROS 2 Performance](docs/ros2/performance.md) |
 | **IDL Codegen** | Rust, C, C++, Python, TypeScript, Rust-micro, C-micro | All |
 
 > **New to DDS?** Read [What is DDS?](https://docs.hdds.io/getting-started/what-is-dds) for a beginner-friendly introduction.
@@ -40,12 +40,13 @@ HDDS is a from-scratch implementation of the OMG DDS (Data Distribution Service)
 
 ```bash
 # Clone and build
-git clone https://git.hdds.io/hdds/hdds.git && cd hdds
+git clone https://github.com/hdds-team/hdds.git && cd hdds
+# (from the release archive instead: it unpacks to hdds-<version>/, cd there)
 cargo build --release
 
 # Install the code generator (generates types for Rust, C, C++, Python, TypeScript, embedded).
 # Use hddsgen 2.0 or later with this release: `hddsgen --version` to check.
-git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen
+git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen
 
 # Generate the sample types (sdk/samples/**/generated/ is not checked in)
 sdk/samples/scripts/generate.sh
@@ -55,6 +56,10 @@ cd sdk/samples/01_basics/rust
 cargo run --bin hello_world           # Terminal 1: subscriber
 cargo run --bin hello_world -- pub    # Terminal 2: publisher
 ```
+
+> **Domain:** samples use DDS domain 0 unless `HDDS_DOMAIN_ID` is set. On a shared
+> machine, export a distinct domain (for example `export HDDS_DOMAIN_ID=42`) in each
+> terminal to avoid receiving other users' samples.
 
 > **If you use the C, Python or TypeScript SDK:** run `cargo build --release -p hdds-c`
 > after any workspace-wide build. A workspace build also builds the ROS 2 middleware
@@ -333,7 +338,7 @@ fake endpoints; none has been certified against a live provider account, so trea
   d0 0 / d1 10 / d2 1 / d3 11), identical across 2.3, 2.4 and 2.5
 - Custom port mapping overrides for firewall traversal
 - Interface filtering by name or IPv4 CIDR
-- Source filtering (`HDDS_SOURCE_ALLOW` / `HDDS_SOURCE_DENY`): not supported in 1.5.0; setting either variable makes participant creation fail
+- Source filtering (`HDDS_SOURCE_ALLOW` / `HDDS_SOURCE_DENY`): not supported in this release; setting either variable makes participant creation fail
 
 ### TCP Transport
 
@@ -770,7 +775,7 @@ Embedded transports: WiFi UDP, LoRa SX1276/78, HC-12 433 MHz, NRF24L01+ 2.4 GHz,
 
 ### IDL Code Generator (hddsgen)
 
-Separate repository: [hdds_gen](https://git.hdds.io/hdds/hdds_gen.git)
+Separate repository: [hdds_gen](https://github.com/hdds-team/hdds_gen.git)
 
 ```bash
 hddsgen gen <target> input.idl [--example] [--out-dir ./project]
@@ -879,6 +884,19 @@ cargo test
 - Mobility end-to-end tests
 - Publisher/subscriber integration tests
 - Late joiner (TRANSIENT_LOCAL) tests
+
+### Release validation
+
+Every release candidate goes through a validation pipeline before it is tagged, and a failing gate rejects the candidate. It covers:
+
+- a compilation check of all targets with all features, an isolated feature matrix, and Clippy with warnings as errors;
+- the unit and integration test suites, with a floor on the number of passing tests;
+- a multi-layer audit scan (unsafe budget, panic paths, dependency advisories, secrets, complexity): a CRITICAL or HIGH finding fails the scan and rejects the candidate (an in-code justification can clear some code-level findings), and a run above the MEDIUM or LOW cap fails;
+- fuzzing, Valgrind, the `hdds` crate's unit and integration tests, in its default feature set, under AddressSanitizer and MemorySanitizer (excluding tests whose names match patterns aimed at timing, stress, network-setup and memory-footprint tests; the patterns also catch some ordinary tests), and ThreadSanitizer on targeted concurrency suites;
+- interoperability checks against other DDS implementations, and the OMG DDS interoperability test suite, re-run on every pair that involves HDDS and compared cell by cell with an official OMG reference run: no cell that passed there may fail in a majority of re-runs;
+- golden CDR2 vectors, the C++ SDK and samples with a publish/subscribe smoke test, the `hdds_gen` code generator, and tests across the language SDKs.
+
+The validation report and certificate of each release (every gate, its result and its logs) are available free of charge to professional users, on request: see [Certification-ready](https://hdds.io/certification-ready).
 
 ---
 

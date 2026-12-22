@@ -75,7 +75,7 @@ mod coherent_dispose_tests;
 mod durability_service_tests;
 #[cfg(test)]
 mod emission_parity_tests;
-mod emit_canonical;
+pub(crate) mod emit_canonical;
 mod frag_route;
 #[cfg(test)]
 mod group_seq_tests;
@@ -96,6 +96,9 @@ mod plain_group_tests;
 #[cfg(test)]
 mod realpath_parity_probes;
 mod runtime;
+#[cfg(test)]
+mod service_filter_tests;
+pub(crate) mod service_send;
 #[cfg(test)]
 mod tests;
 

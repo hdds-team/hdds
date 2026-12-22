@@ -84,7 +84,7 @@ The equivalent in code, which wins over the variable, is
 | `HDDS_MULTICAST_TTL` | Multicast TTL only | 1-255 |
 | `HDDS_UNICAST_TTL` | Unicast TTL only | 1-255 |
 
-## Source Filtering (not supported in 1.5.0)
+## Source Filtering (not supported in this release)
 
 | Variable | Purpose | Format |
 |----------|---------|--------|
@@ -125,10 +125,11 @@ Python API ignores them.
 | `HDDS_DISCOVERY_PEERS` | Static discovery peer list (metatraffic unicast `host:port`) | `192.168.1.100:7410,192.168.1.101:7410` |
 | `HDDS_INITIAL_PEERS` | Alias for `HDDS_DISCOVERY_PEERS` | `192.168.1.100:7410` |
 | `HDDS_MULTICAST_DISABLE` | Turn multicast discovery off for the node (unicast peers only) | `1`, `true` |
+| `HDDS_SHM_DISABLE` | Turn the shared-memory transport off for the node | `1`, `true` |
 | `HDDS_TRANSPORT` | Transport of the node | `intra`, `udp` |
 
 `rmw_hdds` also parses `HDDS_MULTICAST_ADDRESS`, `HDDS_DISCOVERY_PORT`,
-`HDDS_CONFIG_FILE`, `HDDS_QOS_PROFILE_PATH`, `HDDS_SHM_DISABLE` and the
+`HDDS_CONFIG_FILE`, `HDDS_QOS_PROFILE_PATH` and the
 `HDDS_SECURITY_*` variables, but applies none of them: setting them changes
 nothing in this release. The authoritative table of what the adapter applies
 is in `crates/rmw-hdds/src/env_config.rs`.
@@ -195,7 +196,7 @@ implements no DDS Security in this release, so a node started with
 `ROS_SECURITY_STRATEGY=Enforce` is refused at startup rather than coming up
 unsecured; with `Permissive` the node starts and logs that it is unsecured.
 
-| Variable | Behaviour in 1.5.0 |
+| Variable | Behaviour in this release |
 |----------|--------------------|
 | `ROS_SECURITY_STRATEGY` | `Enforce` makes `rmw_init` fail; `Permissive` starts an unsecured node |
 | `ROS_SECURITY_ENABLE`, `ROS_SECURITY_ENCLAVE` | parsed by `rmw_hdds`, not applied |

@@ -30,7 +30,7 @@ required-features = ["relay"]
 log = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-hdds = { version = "1.5.0", path = "../hdds", optional = true }
+hdds = { version = "1.5.1", path = "../hdds", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 axum = { version = "0.7", optional = true, features = ["ws"] }
 clap = { version = "4", optional = true, features = ["derive"] }

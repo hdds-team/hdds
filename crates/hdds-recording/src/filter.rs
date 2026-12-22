@@ -12,6 +12,7 @@ use std::collections::HashSet;
 pub struct TopicFilter {
     mode: FilterMode,
     patterns: HashSet<String>,
+    excluded: HashSet<String>,
 }
 
 /// Type name filter.
@@ -36,6 +37,7 @@ impl TopicFilter {
         Self {
             mode: FilterMode::Include,
             patterns: topics.into_iter().collect(),
+            excluded: HashSet::new(),
         }
     }
 
@@ -44,17 +46,26 @@ impl TopicFilter {
         Self {
             mode: FilterMode::Exclude,
             patterns: topics.into_iter().collect(),
+            excluded: HashSet::new(),
         }
+    }
+
+    /// Also reject the topics matching `excluded`, on top of the include or
+    /// exclude selection.
+    pub fn with_exclusions(mut self, excluded: Vec<String>) -> Self {
+        self.excluded = excluded.into_iter().collect();
+        self
     }
 
     /// Check if a topic name matches the filter.
     pub fn matches(&self, topic: &str) -> bool {
         let is_match = self.patterns.iter().any(|p| Self::pattern_match(p, topic));
-
-        match self.mode {
+        let selected = match self.mode {
             FilterMode::Include => is_match,
             FilterMode::Exclude => !is_match,
-        }
+        };
+
+        selected && !self.excluded.iter().any(|p| Self::pattern_match(p, topic))
     }
 
     /// Simple wildcard pattern matching.

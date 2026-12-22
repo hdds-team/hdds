@@ -17,6 +17,7 @@ use hdds_xrce::{SerialTransport, XrceAgent, XrceAgentConfig};
 
 #[derive(Parser, Debug)]
 #[command(name = "hdds-xrce-agent", about = "HDDS DDS-XRCE agent")]
+#[command(version)]
 struct Args {
     /// Address the listeners bind to. Defaults to loopback. A wildcard
     /// address here is refused; use --bind-any to say it out loud.

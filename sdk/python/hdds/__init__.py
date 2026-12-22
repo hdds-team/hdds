@@ -47,7 +47,7 @@ from .listener import ReaderListener, WriterListener
 # Cargo.toml ([workspace.package] version); scripts/bump-version.sh rewrites
 # both and scripts/test-sdk.sh fails when they diverge. pyproject.toml reads
 # this attribute (dynamic version), so this line is the single source.
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 
 def version() -> str:

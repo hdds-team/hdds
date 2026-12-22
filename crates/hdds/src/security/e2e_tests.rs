@@ -686,6 +686,114 @@ fn encrypted_samples_cross_between_authenticated_participants() {
     std::thread::sleep(Duration::from_millis(500));
 }
 
+/// Which leg an encrypted BEST_EFFORT pair takes when both sides share a host.
+///
+/// The participant default is `ShmPolicy::Prefer`. A BEST_EFFORT pair whose
+/// two sides both advertise a shared-memory host id resolves to the shared
+/// memory verdict at match time, and the writer then pushes its packets into
+/// its ring instead of sending the UDP copy to that reader. This test records
+/// that an encrypting writer's samples travel that way. Every packet form the
+/// writer builds, the one pushed into the ring included, is built from the
+/// sealed payload, so the leg carries ciphertext, not a plaintext copy.
+///
+/// Two process-wide counters in `transport::shm` observe it: `writes()` is
+/// incremented once per packet the writer pushes into its ring, and `reads()`
+/// once per packet the receiving side admits from a ring. The counters are
+/// shared by every test in the process, so the deltas are read as evidence for
+/// this pair only, not as an exclusive attribution.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_encrypted_best_effort_pair_on_one_host_takes_the_shm_leg() {
+    use crate::generated::temperature::Temperature;
+
+    const TOPIC: &str = "ShmEncryptedTemperature";
+    const SAMPLES: usize = 5;
+
+    let domain = unique_domain();
+    let fixture = fixture_with_encryption(true);
+    let publisher = secure_participant("shm_enc_pub", domain.id(), &fixture);
+    let subscriber = secure_participant("shm_enc_sub", domain.id(), &fixture);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            has_discovered(&publisher, &subscriber) && has_discovered(&subscriber, &publisher)
+        }),
+        "SPDP discovery never completed -- enabling encryption must not break discovery"
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            has_authenticated(&publisher, &subscriber) && has_authenticated(&subscriber, &publisher)
+        }),
+        "the pair never authenticated with encryption enabled"
+    );
+
+    let writer = publisher
+        .topic::<Temperature>(TOPIC)
+        .expect("writer topic")
+        .writer()
+        .qos(QoS::best_effort())
+        .build()
+        .expect("writer");
+    let reader = subscriber
+        .topic::<Temperature>(TOPIC)
+        .expect("reader topic")
+        .reader()
+        .qos(QoS::best_effort())
+        .build()
+        .expect("reader");
+
+    // SEDP matching, then the distribution sweep (250 ms cadence).
+    std::thread::sleep(Duration::from_millis(1000));
+
+    let metrics = crate::transport::shm::global_metrics();
+    let writes_before = metrics.writes();
+    let reads_before = metrics.reads();
+
+    // BEST_EFFORT gives no repair: a sample written before the reader holds
+    // the data-plane key is simply lost, so keep writing until enough arrive.
+    let mut received = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while received < SAMPLES && Instant::now() < deadline {
+        writer
+            .write(&Temperature {
+                value: 21.5,
+                timestamp: 1_754_000_000,
+            })
+            .expect("an encrypting writer with a minted key must accept the sample");
+        std::thread::sleep(Duration::from_millis(100));
+        while let Ok(Some(_)) = reader.take() {
+            received += 1;
+        }
+    }
+
+    let shm_writes = metrics.writes().saturating_sub(writes_before);
+    let shm_reads = metrics.reads().saturating_sub(reads_before);
+
+    assert!(
+        received > 0,
+        "no encrypted BEST_EFFORT sample crossed between two authenticated participants \
+         on one host (the pair matched and every write succeeded)"
+    );
+    assert!(
+        shm_writes > 0,
+        "the encrypted BEST_EFFORT pair on one host never pushed a packet into the \
+         shared-memory ring: it took the UDP leg (writes delta = {shm_writes}, \
+         reads delta = {shm_reads}, samples received = {received})"
+    );
+    assert!(
+        shm_reads > 0,
+        "the writer pushed {shm_writes} packets into its ring but the receiving side \
+         admitted none from shared memory (reads delta = {shm_reads}, \
+         samples received = {received})"
+    );
+
+    drop(writer);
+    drop(reader);
+    drop(publisher);
+    drop(subscriber);
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 /// The refusal must cover the intra-process leg, not just the wire.
 ///
 /// `DomainRegistry::global()` is a process-wide `OnceLock` keyed by domain id

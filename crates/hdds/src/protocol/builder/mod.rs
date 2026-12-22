@@ -29,8 +29,8 @@ pub(crate) use extract::{
     extract_group_coherent_set, extract_group_end_without_coherent_set, extract_group_entity_id,
     extract_group_seq_num, extract_inline_qos, extract_inline_qos_at, extract_key_hash,
     extract_key_payload, extract_key_payload_at, extract_participant_guid_from_serialized_key,
-    extract_serialized_key_at, extract_status_info, extract_writer_group_info,
-    is_data_at_without_sample,
+    extract_related_identity, extract_serialized_key_at, extract_status_info,
+    extract_writer_group_info, is_data_at_without_sample,
 };
 pub use extract::{
     extract_data_payload, extract_ecs_marker, extract_end_coherent_marker, extract_sequence_number,
@@ -55,9 +55,11 @@ pub use packet::{
     build_ecs_data_submessage_count, build_ecs_data_submessage_count_ts,
     build_ecs_data_submessage_ts, build_ecs_spec_ts, build_gap_packet, build_gap_packet_filtered,
     build_gap_packet_from_parts, build_gap_packet_group, build_heartbeat_packet,
-    build_heartbeat_packet_group, build_heartbeat_packet_with_context, data_frag_inline_qos,
+    build_heartbeat_packet_group, build_heartbeat_packet_with_context,
+    build_service_data_frag_packets_ts, build_service_data_packet, data_frag_inline_qos,
     downgrade_data_encap_to_plain_cdr2, prepend_header_extension, put_inline_qos_in_first_fragment,
-    should_fragment, with_liveliness_assertion_flags, RtpsEndpointContext, DEFAULT_FRAGMENT_SIZE,
+    service_frame_inline_qos_len, service_frame_needs_fragments, should_fragment,
+    with_liveliness_assertion_flags, RtpsEndpointContext, DEFAULT_FRAGMENT_SIZE,
     DEFAULT_MAX_UNFRAGMENTED_SIZE, GAP_FILTERED_COUNT_FLAG, GAP_GROUP_INFO_FLAG,
     HEARTBEAT_GROUP_INFO_FLAG, READER_ENTITY_ID_OFFSET,
 };

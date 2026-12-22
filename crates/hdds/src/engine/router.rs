@@ -22,7 +22,7 @@ use crate::core::discovery::multicast::{
 use crate::core::discovery::{EndpointRegistry, FragmentBuffer, GUID};
 use crate::core::reader::ReaderProxyRegistry;
 use crate::core::rtps_constants::INTERCOM_VENDOR_ID_U16;
-use crate::engine::demux::TopicRegistry;
+use crate::engine::demux::{ServiceDelivery, TopicRegistry};
 use crate::engine::router_spin::RouterSpinner;
 use crate::engine::subscriber::LifecycleKey;
 use crate::engine::wake::WakeNotifier;
@@ -1292,6 +1292,65 @@ fn note_dropped_before_discovery(payload: &[u8], writer_guid: [u8; 16], registry
     registry.note_dropped_before_discovery(writer_guid, seq);
 }
 
+/// The frame of a reassembled service sample: the identity the first
+/// fragment's inline QoS carries (OOB), or the prefix of its body (IB16). The
+/// same refusals as `service_frame_for_route`.
+#[cold]
+fn service_frame_from_reassembly(
+    inline_qos: Option<(&[u8], bool)>,
+    seq: u64,
+    body: &[u8],
+    encap_repr_id: Option<u16>,
+    writer: super::demux::ServiceWireFamily,
+) -> Option<Vec<u8>> {
+    use crate::dds::service_frame::{
+        frame_from_ib16_wire, frame_from_oob_wire, FAMILY_IB16, FAMILY_OOB,
+    };
+    if encap_repr_id? & 0x0001 == 0 {
+        return None;
+    }
+    match writer.family {
+        FAMILY_OOB => {
+            let (qos, is_le) = inline_qos?;
+            let identity = builder::extract_related_identity(qos, is_le, writer.accepts_custom)?;
+            frame_from_oob_wire(identity, seq, body)
+        }
+        FAMILY_IB16 => frame_from_ib16_wire(body),
+        _ => None,
+    }
+}
+
+/// The frame a ROS 2 service DATA is delivered as (`dds::service_frame`):
+/// the identity its framing carries, then the body. `None` refuses the sample
+/// (never run): a non-little-endian or missing encapsulation, an OOB identity
+/// that is missing or out of range, or an IB16 sample shorter than its prefix.
+#[cold]
+fn service_frame_for_route(
+    packet: &[u8],
+    body: &[u8],
+    encap_repr_id: Option<u16>,
+    writer: super::demux::ServiceWireFamily,
+) -> Option<Vec<u8>> {
+    use crate::dds::service_frame::{
+        frame_from_ib16_wire, frame_from_oob_wire, FAMILY_IB16, FAMILY_OOB,
+    };
+    // The representation must be little endian: the framing is read in it.
+    if encap_repr_id? & 0x0001 == 0 {
+        return None;
+    }
+    match writer.family {
+        FAMILY_OOB => {
+            let (inline_qos, is_le) = builder::extract_inline_qos(packet)?;
+            let identity =
+                builder::extract_related_identity(inline_qos, is_le, writer.accepts_custom)?;
+            let seq = builder::extract_sequence_number(packet)?;
+            frame_from_oob_wire(identity, seq, body)
+        }
+        FAMILY_IB16 => frame_from_ib16_wire(body),
+        _ => None,
+    }
+}
+
 /// Route an RTPS data packet to the matching topic subscribers, updating metrics.
 ///
 /// Returns [`RouteStatus::Delivered`] on success, or an error variant when the packet
@@ -2011,6 +2070,36 @@ pub fn route_data_packet(
         }
     }
 
+    // The service subscribers of a topic receive the service frame of a
+    // service writer's DATA (`dds::service_frame`); plain subscribers always
+    // receive the body. The framing record is read only while a service
+    // subscriber is registered on this topic.
+    let service_frame_owned: Vec<u8>;
+    let service = if topic.has_service_subscriber() {
+        match writer_guid.and_then(|guid| registry.writer_service_family(&guid)) {
+            Some(writer) => {
+                match service_frame_for_route(payload, cdr2_payload, encap_repr_id, writer) {
+                    Some(frame) => {
+                        service_frame_owned = frame;
+                        ServiceDelivery::Frame(&service_frame_owned)
+                    }
+                    None => {
+                        log::debug!(
+                            "[ROUTER] refuse service DATA topic='{}' reason=framing",
+                            topic_name
+                        );
+                        ServiceDelivery::Refused
+                    }
+                }
+            }
+            // No framing recorded for this writer: its service subscribers
+            // are refused the sample (never a plain body read as a frame).
+            None => ServiceDelivery::Refused,
+        }
+    } else {
+        ServiceDelivery::Body
+    };
+
     // EXCLUSIVE ownership is not decided here: each EXCLUSIVE reader
     // arbitrates on the instance key it decodes (DDS v1.4 Sec.2.2.3.10),
     // after its reliability bookkeeping has received the sample.
@@ -2064,31 +2153,35 @@ pub fn route_data_packet(
                         inline_qos_opt,
                         None,
                     );
-                    topic.deliver_keyed(
+                    topic.deliver_keyed_framed(
                         guid,
                         seq,
                         cdr2_payload,
                         cdr_version,
+                        encap_repr_id,
                         inline_qos_opt.and_then(|(iq, is_le)| builder::extract_key_hash(iq, is_le)),
                         coherent_sn,
                         group_sn,
                         publisher_entity_id,
+                        service,
                     )
                 } else {
-                    topic.deliver_keyed(
+                    topic.deliver_keyed_framed(
                         guid,
                         seq,
                         cdr2_payload,
                         cdr_version,
+                        encap_repr_id,
                         inline_qos_opt.and_then(|(iq, is_le)| builder::extract_key_hash(iq, is_le)),
                         None,
                         None,
                         None,
+                        service,
                     )
                 }
             }
         }),
-        None => topic.deliver(seq, cdr2_payload, cdr_version),
+        None => topic.deliver_framed(seq, cdr2_payload, cdr_version, service),
     };
 
     metrics.packets_routed.fetch_add(1, Ordering::Relaxed);
@@ -2554,6 +2647,37 @@ fn route_reassembled_data(
         .and_then(|id| crate::dds::cdr_negotiation::cdr_version_from_representation_id(id).ok())
         .unwrap_or(crate::dds::CdrVersion::Xcdr2);
 
+    // A reassembled service sample reaches the service subscribers as a single
+    // DATA does (see `route_data_packet`): the identity its first fragment
+    // carries, then the body. Plain subscribers always get the body.
+    let service_frame_owned: Vec<u8>;
+    let service = if topic.has_service_subscriber() {
+        match registry.writer_service_family(&guid_bytes) {
+            Some(writer) => match service_frame_from_reassembly(
+                inline_qos,
+                seq,
+                payload_to_deliver,
+                encap_repr_id,
+                writer,
+            ) {
+                Some(frame) => {
+                    service_frame_owned = frame;
+                    ServiceDelivery::Frame(&service_frame_owned)
+                }
+                None => {
+                    log::debug!(
+                        "[ROUTER] refuse reassembled service DATA topic='{}' reason=framing",
+                        topic_name
+                    );
+                    ServiceDelivery::Refused
+                }
+            },
+            None => ServiceDelivery::Refused,
+        }
+    } else {
+        ServiceDelivery::Body
+    };
+
     // EXCLUSIVE ownership: arbitrated by each reader (see route_data_packet).
 
     // A fragmented change of a coherent set carries the set's tags in the
@@ -2610,26 +2734,30 @@ fn route_reassembled_data(
                     inline_qos,
                     None,
                 );
-                topic.deliver_keyed(
+                topic.deliver_keyed_framed(
                     guid_bytes,
                     seq,
                     payload_to_deliver,
                     cdr_version,
+                    encap_repr_id,
                     inline_qos.and_then(|(iq, is_le)| builder::extract_key_hash(iq, is_le)),
                     coherent_sn,
                     group_sn,
                     publisher_entity_id,
+                    service,
                 )
             } else {
-                topic.deliver_keyed(
+                topic.deliver_keyed_framed(
                     guid_bytes,
                     seq,
                     payload_to_deliver,
                     cdr_version,
+                    encap_repr_id,
                     inline_qos.and_then(|(iq, is_le)| builder::extract_key_hash(iq, is_le)),
                     None,
                     None,
                     None,
+                    service,
                 )
             };
             if let Some(lifecycle) = inline_lifecycle {
@@ -7552,5 +7680,272 @@ mod ordered_interest_tests {
         }
         assert_eq!(route_ordered_group(writer, 9).map(|c| c.gsn), Some(2));
         assert_eq!(route_ordered_group_set_first(change), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod service_framing_pins {
+    use super::*;
+    use crate::dds::service_frame::{
+        build_frame, encode_oob, ServiceIdentity, FAMILY_IB16, FAMILY_OOB,
+    };
+    use std::sync::Mutex as StdMutex;
+
+    /// Captures every (seq, payload) a topic subscriber receives.
+    struct Capture {
+        topic: String,
+        got: StdMutex<Vec<(u64, Vec<u8>)>>,
+    }
+    impl crate::engine::subscriber::Subscriber for Capture {
+        fn topic_name(&self) -> &str {
+            &self.topic
+        }
+        fn on_data(&self, _topic: &str, seq: u64, data: &[u8]) {
+            self.got
+                .lock()
+                .expect("capture lock")
+                .push((seq, data.to_vec()));
+        }
+    }
+
+    fn ctx(prefix: [u8; 12]) -> crate::protocol::builder::RtpsEndpointContext {
+        crate::protocol::builder::RtpsEndpointContext {
+            guid_prefix: prefix,
+            reader_entity_id: [0, 0, 0, 0],
+            writer_entity_id: [0x00, 0x00, 0x20, 0x02],
+            encapsulation_kind: 0x0007,
+            publisher_entity_id: [0; 4],
+        }
+    }
+
+    fn writer_guid(prefix: [u8; 12]) -> [u8; 16] {
+        let mut g = [0u8; 16];
+        g[..12].copy_from_slice(&prefix);
+        g[12..].copy_from_slice(&[0x00, 0x00, 0x20, 0x02]);
+        g
+    }
+
+    fn reply_packet(
+        prefix: [u8; 12],
+        topic: &str,
+        sn: u64,
+        related: [u8; 16],
+        related_sn: u64,
+        body: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let frame = build_frame(
+            ServiceIdentity::Reply {
+                related_guid: related,
+                related_sn,
+            },
+            0,
+            body,
+        );
+        let packet = crate::protocol::builder::build_service_data_packet(
+            &ctx(prefix),
+            topic,
+            sn,
+            &frame,
+            crate::dds::CdrVersion::Xcdr2,
+            (0, 0),
+        );
+        (packet, frame)
+    }
+
+    /// A plain subscriber of a service topic gets the body of a service DATA,
+    /// never its frame: the frame goes to service subscribers only.
+    #[test]
+    fn a_plain_subscriber_of_a_service_topic_gets_the_body() {
+        let topic = "rq/plain_body";
+        let prefix = [0x81; 12];
+        let body = [1u8, 2, 3, 4];
+        let (packet, _frame) = reply_packet(prefix, topic, 1, [0xA1; 16], 9, &body);
+        let registry = TopicRegistry::new();
+        let plain = Arc::new(Capture {
+            topic: topic.to_string(),
+            got: StdMutex::new(Vec::new()),
+        });
+        registry
+            .register_subscriber(plain.clone())
+            .expect("register subscriber");
+        registry.register_writer_guid(writer_guid(prefix), topic.to_string());
+        registry.register_writer_service_family(writer_guid(prefix), Some(FAMILY_OOB), false);
+        let metrics = RouterMetrics::new();
+
+        let status = route_data_packet(&packet, packet.len(), None, &registry, &metrics);
+
+        assert_eq!(status, RouteStatus::Delivered);
+        let got = plain.got.lock().expect("capture lock").clone();
+        assert_eq!(
+            got,
+            vec![(1, body.to_vec())],
+            "a plain subscriber of the topic gets the body; the service frame is for service readers only"
+        );
+    }
+
+    /// Two service DATA in one RTPS datagram, each with its own identity in
+    /// inline QoS. The second must not inherit the first's.
+    #[test]
+    fn two_service_data_in_one_datagram_keep_their_own_identity() {
+        let topic = "rq/two_in_one";
+        let prefix = [0x91; 12];
+        let body1 = [1u8, 0, 0, 0];
+        let body2 = [2u8, 0, 0, 0];
+        let (packet1, frame1) = reply_packet(prefix, topic, 1, [0xA1; 16], 11, &body1);
+        let (packet2, frame2) = reply_packet(prefix, topic, 2, [0xB2; 16], 22, &body2);
+        // One datagram: packet1 (RTPS header + DATA 1), then packet2's DATA
+        // submessage only (its own header dropped).
+        let mut combined = packet1.clone();
+        combined.extend_from_slice(&packet2[20..]);
+        let (count, _) = data_submessages(&combined);
+        assert_eq!(count, 2, "the datagram carries two DATA submessages");
+
+        let registry = TopicRegistry::new();
+        // A service subscriber: it receives the frames, not the bodies.
+        let sub = Arc::new(ServiceCapture {
+            topic: topic.to_string(),
+            got: StdMutex::new(Vec::new()),
+        });
+        registry
+            .register_subscriber(sub.clone())
+            .expect("register subscriber");
+        registry.register_writer_guid(writer_guid(prefix), topic.to_string());
+        registry.register_writer_service_family(writer_guid(prefix), Some(FAMILY_OOB), false);
+        let metrics = RouterMetrics::new();
+
+        let status = route_data_packet(&combined, combined.len(), None, &registry, &metrics);
+
+        assert_eq!(status, RouteStatus::Delivered);
+        let got = sub.got.lock().expect("capture lock").clone();
+        assert_eq!(
+            got,
+            vec![(1, frame1.clone()), (2, frame2.clone())],
+            "each DATA is framed with its own identity"
+        );
+        let _ = encode_oob; // keep the frame helper in scope for readers of this test
+    }
+
+    /// Captures every (seq, payload) a service subscriber receives.
+    struct ServiceCapture {
+        topic: String,
+        got: StdMutex<Vec<(u64, Vec<u8>)>>,
+    }
+    impl crate::engine::subscriber::Subscriber for ServiceCapture {
+        fn topic_name(&self) -> &str {
+            &self.topic
+        }
+        fn on_data(&self, _topic: &str, seq: u64, data: &[u8]) {
+            self.got
+                .lock()
+                .expect("capture lock")
+                .push((seq, data.to_vec()));
+        }
+        fn service_endpoint(&self) -> bool {
+            true
+        }
+    }
+
+    /// A plain and a service subscriber on one topic, a writer of `prefix`,
+    /// and its recorded framing (`family`, `None` for no record).
+    fn pair_registry(
+        topic: &str,
+        prefix: [u8; 12],
+        family: Option<u8>,
+    ) -> (TopicRegistry, Arc<Capture>, Arc<ServiceCapture>) {
+        let registry = TopicRegistry::new();
+        let plain = Arc::new(Capture {
+            topic: topic.to_string(),
+            got: StdMutex::new(Vec::new()),
+        });
+        let service = Arc::new(ServiceCapture {
+            topic: topic.to_string(),
+            got: StdMutex::new(Vec::new()),
+        });
+        registry
+            .register_subscriber(plain.clone())
+            .expect("register plain subscriber");
+        registry
+            .register_subscriber(service.clone())
+            .expect("register service subscriber");
+        registry.register_writer_guid(writer_guid(prefix), topic.to_string());
+        registry.register_writer_service_family(writer_guid(prefix), family, false);
+        (registry, plain, service)
+    }
+
+    /// Pins: a service subscriber gets the frame, a plain one the body; a
+    /// service subscriber without a recorded framing is refused the sample,
+    /// and a frame that cannot be built is refused for its subscriber only.
+    #[test]
+    fn a_service_subscriber_gets_the_frame_and_a_plain_one_the_body() {
+        let topic = "rq/r1_pair";
+        let prefix = [0x83; 12];
+        let body = [1u8, 2, 3, 4];
+        let (packet, frame) = reply_packet(prefix, topic, 1, [0xA1; 16], 9, &body);
+        let (registry, plain, service) = pair_registry(topic, prefix, Some(FAMILY_OOB));
+        let metrics = RouterMetrics::new();
+
+        let status = route_data_packet(&packet, packet.len(), None, &registry, &metrics);
+
+        assert_eq!(status, RouteStatus::Delivered);
+        assert_eq!(
+            plain.got.lock().expect("capture lock").clone(),
+            vec![(1, body.to_vec())],
+            "a plain subscriber gets the body"
+        );
+        assert_eq!(
+            service.got.lock().expect("capture lock").clone(),
+            vec![(1, frame)],
+            "a service subscriber gets the frame"
+        );
+        assert_eq!(metrics.delivery_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_service_subscriber_without_a_recorded_framing_is_refused_the_sample() {
+        let topic = "rq/r1_norecord";
+        let prefix = [0x84; 12];
+        let body = [1u8, 2, 3, 4];
+        let (packet, _frame) = reply_packet(prefix, topic, 1, [0xA1; 16], 9, &body);
+        let (registry, plain, service) = pair_registry(topic, prefix, None);
+        let metrics = RouterMetrics::new();
+
+        let status = route_data_packet(&packet, packet.len(), None, &registry, &metrics);
+
+        assert_eq!(status, RouteStatus::Delivered);
+        assert_eq!(
+            plain.got.lock().expect("capture lock").clone(),
+            vec![(1, body.to_vec())],
+            "a plain subscriber gets the body"
+        );
+        assert!(
+            service.got.lock().expect("capture lock").is_empty(),
+            "a service subscriber never gets a plain body read as a frame"
+        );
+        assert_eq!(
+            metrics.delivery_errors.load(Ordering::Relaxed),
+            1,
+            "the refused sample is counted"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_built_is_refused_for_the_service_subscriber_only() {
+        let topic = "rq/r1_framing";
+        let prefix = [0x85; 12];
+        // An IB16 writer whose body is shorter than the 16-byte prefix.
+        let body = [1u8, 2, 3, 4];
+        let (packet, _frame) = reply_packet(prefix, topic, 1, [0xA1; 16], 9, &body);
+        let (registry, plain, service) = pair_registry(topic, prefix, Some(FAMILY_IB16));
+        let metrics = RouterMetrics::new();
+
+        let status = route_data_packet(&packet, packet.len(), None, &registry, &metrics);
+
+        assert_eq!(status, RouteStatus::Delivered);
+        assert_eq!(
+            plain.got.lock().expect("capture lock").clone(),
+            vec![(1, body.to_vec())]
+        );
+        assert!(service.got.lock().expect("capture lock").is_empty());
+        assert_eq!(metrics.delivery_errors.load(Ordering::Relaxed), 1);
     }
 }

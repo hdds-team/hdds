@@ -46,6 +46,11 @@ pub enum RosidlError {
     NullMembers,
     /// Hash retrieval function was missing or returned null.
     MissingHash,
+    /// The type support identifier is not one the walker reads.
+    UnsupportedTypeSupport {
+        /// Identifier found on the handle (empty when the handle carries none).
+        identifier: String,
+    },
     /// Failed to decode a C string to UTF-8.
     InvalidUtf8(str::Utf8Error),
     /// Encountered an array/sequence bound that exceeds `u32::MAX`.

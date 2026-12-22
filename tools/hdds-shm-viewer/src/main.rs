@@ -111,7 +111,7 @@ const NOTIFY_V2_USER_TABLE_SANITY_CAP: u32 = 1 << 16;
 /// Inspect HDDS shared memory segments
 #[derive(Parser, Debug)]
 #[command(name = "hdds-shm-viewer")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(about = "Inspect HDDS shared memory segments")]
 struct Args {
     /// Filter by domain ID

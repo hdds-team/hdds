@@ -1,28 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright (c) 2025-2026 naskel.com
 
-use crate::{BytePayload, HddsError, HddsRmwQosProfile};
-use hdds::api::{DataReader, DataWriter, Error as ApiError, GuardCondition, QoS, StatusCondition};
+use self::cpp_runtime::cpp_runtime;
+use crate::{plain_reader, BytePayload, HddsError, HddsRmwQosProfile};
+use hdds::api::{Condition, DataWriter, Error as ApiError, GuardCondition, QoS, StatusCondition};
 use hdds::core::rt::TopicMerger;
 #[cfg(feature = "xtypes")]
 use hdds::core::types::TypeObjectHandle;
 use hdds::core::types::ROS_HASH_SIZE;
-// Only the Linux-only SHM shim branches on the reliability kind.
-#[cfg(target_os = "linux")]
-use hdds::qos::Reliability;
 use hdds::rmw::context::RmwContext;
 use hdds::rmw::graph::{EndpointQos, NodeEndpointSummary, RMW_GID_STORAGE_SIZE};
-use hdds::rmw::waitset::{ConditionHandle, ConditionKey};
-// The rmw shared-memory shim is Linux-only: `hdds::transport::shm` exports the
-// ring types on Linux and a policy-only stub everywhere else (see
-// crates/hdds/src/transport/mod.rs). Every use of the ring types below carries
-// the same `target_os = "linux"` gate so the ROS 2 shim cross-builds for
-// Windows.
-#[cfg(target_os = "linux")]
-use hdds::transport::shm::{self as shm, ShmRingReader, ShmRingWriter, DEFAULT_RING_CAPACITY};
+use hdds::rmw::waitset::{ConditionHandle, ConditionKey, RmwWaitSet};
 use hdds::xtypes::builder::{
-    rosidl_message_type_support_t, rosidl_typesupport_introspection_c__MessageMember,
-    RosMessageMetadata, RosidlError,
+    rosidl_message_type_support_t, rosidl_type_hash_t,
+    rosidl_typesupport_introspection_c__MessageMember, RosMessageMetadata, RosidlError,
+    TypesupportFlavour,
 };
 use std::collections::HashMap;
 use std::convert::TryFrom;
@@ -34,12 +26,10 @@ use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::slice;
 use std::sync::{Arc, Mutex};
-// Only the Linux-only SHM shim maps below need a reader/writer lock.
-#[cfg(target_os = "linux")]
-use std::sync::RwLock;
 use std::time::Duration;
 
 mod codec;
+mod cpp_runtime;
 mod dynamic_to_ros;
 mod ros2_types;
 
@@ -136,8 +126,6 @@ const LONG_DOUBLE_ALIGN: usize = 16;
 ///   4. `writer_mergers`          (never held simultaneously with reader_ptrs_by_topic)
 ///   5. `reader_ptrs_by_topic`    (never held simultaneously with writer_mergers)
 ///   6. `reader_status`           (independent, never overlaps with 1-5)
-///   7. `shm_writers`             (independent)
-///   8. `shm_readers_by_topic`    (independent)
 ///
 /// For `ForeignRmwWaitSet`: `reader_keys` must NEVER be held when calling
 /// context methods that acquire `registry` or `reader_map`.
@@ -156,13 +144,6 @@ pub struct ForeignRmwContext {
     writer_mergers: Mutex<HashMap<String, Vec<Arc<TopicMerger>>>>,
     /// Reader pointers keyed by topic for late writer binding
     reader_ptrs_by_topic: Mutex<HashMap<String, Vec<*const c_void>>>,
-    /// SHM ring writers keyed by topic (for inter-process same-machine delivery).
-    /// RwLock<HashMap> + per-topic Mutex avoids serializing different topics on publish.
-    #[cfg(target_os = "linux")]
-    shm_writers: RwLock<HashMap<String, Mutex<ShmRingWriter>>>,
-    /// SHM ring readers keyed by topic (for inter-process same-machine receive).
-    #[cfg(target_os = "linux")]
-    shm_readers_by_topic: RwLock<HashMap<String, Mutex<Vec<ShmRingReader>>>>,
 }
 
 struct ConditionRecord {
@@ -177,17 +158,53 @@ pub(crate) struct WaitHit {
     pub(crate) reader_ptr: Option<*const c_void>,
 }
 
+/// One condition attached to a wait set, with the number of holders that
+/// attached it. The core refuses a second attach of the same condition, so the
+/// wait set counts the holders and detaches the condition with the last one.
+struct Attachment {
+    handle: ConditionHandle,
+    holders: usize,
+    /// True for a guard condition, false for a reader's status condition. A key
+    /// belongs to one kind: a guard never joins a reader's attachment.
+    guard: bool,
+}
+
+/// What one wait of a wait set woke.
+pub struct WaitReport {
+    /// Readers of the wait set whose status condition fired.
+    pub readers: Vec<*const c_void>,
+    /// Whether the context graph guard fired. It is reported only to a wait
+    /// set that attached it, like any other guard.
+    pub graph: bool,
+    /// Keys of the attached guards that fired, the graph guard included when
+    /// the caller attached it.
+    pub guards: Vec<ConditionKey>,
+}
+
+/// One rmw wait set: a core waitset of its own plus the conditions attached to it.
+///
+/// Every wait set blocks on its own core waitset, so two wait sets of one
+/// context can wait at the same time (the core waitset refuses a second waiter
+/// on the same object). Conditions are attached per wait set; a core condition
+/// may be attached to several waitsets at once.
+///
+/// Lock order: `attached`, then `reader_keys`. Neither is held across `wait`.
 pub struct ForeignRmwWaitSet {
     ctx: Arc<ForeignRmwContext>,
+    core: RmwWaitSet,
+    /// Attachments of this wait set, by condition key. The last holder to detach
+    /// an entry removes it, and its handle detaches the condition from `core`.
+    attached: Mutex<HashMap<ConditionKey, Attachment>>,
     reader_keys: Mutex<HashMap<*const c_void, ConditionKey>>,
 }
 
 #[cfg(feature = "xtypes")]
 fn map_rosidl_error(err: RosidlError) -> ApiError {
     match err {
-        RosidlError::NullTypeSupport | RosidlError::NullMembers | RosidlError::MissingHash => {
-            ApiError::Config(String::new())
-        }
+        RosidlError::NullTypeSupport
+        | RosidlError::NullMembers
+        | RosidlError::MissingHash
+        | RosidlError::UnsupportedTypeSupport { .. } => ApiError::Config(String::new()),
         RosidlError::UnsupportedType(_) => ApiError::Unsupported,
         RosidlError::InvalidUtf8(_)
         | RosidlError::BoundOverflow { .. }
@@ -198,27 +215,6 @@ fn map_rosidl_error(err: RosidlError) -> ApiError {
 #[cfg(not(feature = "xtypes"))]
 fn map_rosidl_error(_err: RosidlError) -> ApiError {
     ApiError::Unsupported
-}
-
-/// Generate a deterministic 16-byte pseudo-GUID from a topic name.
-/// Used for SHM segment naming when writer GUID is not accessible.
-#[cfg(target_os = "linux")]
-fn topic_to_shm_guid(topic: &str) -> [u8; 16] {
-    let mut guid = [0u8; 16];
-    let mut h: u32 = 2_166_136_261;
-    for byte in topic.bytes() {
-        h ^= u32::from(byte);
-        h = h.wrapping_mul(16_777_619);
-    }
-    // Spread hash across 16 bytes with different seeds
-    guid[0..4].copy_from_slice(&h.to_le_bytes());
-    let h2 = h.wrapping_mul(2_654_435_761);
-    guid[4..8].copy_from_slice(&h2.to_le_bytes());
-    let h3 = h2.wrapping_mul(2_654_435_761);
-    guid[8..12].copy_from_slice(&h3.to_le_bytes());
-    let h4 = h3.wrapping_mul(2_654_435_761);
-    guid[12..16].copy_from_slice(&h4.to_le_bytes());
-    guid
 }
 
 impl ForeignRmwContext {
@@ -255,10 +251,6 @@ impl ForeignRmwContext {
             metadata_cache: Mutex::new(HashMap::new()),
             writer_mergers: Mutex::new(HashMap::new()),
             reader_ptrs_by_topic: Mutex::new(HashMap::new()),
-            #[cfg(target_os = "linux")]
-            shm_writers: RwLock::new(HashMap::new()),
-            #[cfg(target_os = "linux")]
-            shm_readers_by_topic: RwLock::new(HashMap::new()),
         })
     }
 
@@ -284,9 +276,13 @@ impl ForeignRmwContext {
         self.ctx.user_unicast_locators()
     }
 
+    /// Metadata for a type support, cached by pointer. The identifier check lives in
+    /// `RosMessageMetadata::from_type_support_with_hash`: a foreign handle comes back as
+    /// `ApiError::Config`, which the endpoint callers turn into fallback metadata.
     fn metadata_for(
         &self,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
     ) -> Result<Arc<RosMessageMetadata>, ApiError> {
         if type_support.is_null() {
             return Err(ApiError::Config(String::new()));
@@ -301,21 +297,9 @@ impl ForeignRmwContext {
             return Ok(Arc::clone(entry));
         }
 
-        unsafe {
-            let id_ptr = (*type_support).typesupport_identifier;
-            if id_ptr.is_null() {
-                return Err(ApiError::Config(String::new()));
-            }
-            let id = CStr::from_ptr(id_ptr)
-                .to_str()
-                .map_err(|_| ApiError::Config(String::new()))?;
-            if id != "rosidl_typesupport_introspection_c" {
-                return Err(ApiError::Config(String::new()));
-            }
-        }
-
-        let metadata = unsafe { RosMessageMetadata::from_type_support(type_support) }
-            .map_err(map_rosidl_error)?;
+        let metadata =
+            unsafe { RosMessageMetadata::from_type_support_with_hash(type_support, type_hash) }
+                .map_err(map_rosidl_error)?;
         // RosMessageMetadata contains raw FFI pointers (not Send/Sync) but Arc is used
         // only for ref-counting within the single-threaded FFI context, not cross-thread sharing.
         #[allow(clippy::arc_with_non_send_sync)]
@@ -363,6 +347,7 @@ impl ForeignRmwContext {
             hash_value: [0u8; ROS_HASH_SIZE],
             // No members to detect from; nothing walks this metadata's fields.
             layout: hdds::xtypes::builder::ros_introspection_layout(),
+            flavour: hdds::xtypes::builder::TypesupportFlavour::C,
         }
     }
 
@@ -375,16 +360,18 @@ impl ForeignRmwContext {
         self.ctx.unregister_node(name, namespace_);
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the C entry point: one argument per wire field
     pub fn register_publisher_endpoint(
         &self,
         name: &str,
         namespace_: &str,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
         gid: [u8; RMW_GID_STORAGE_SIZE],
         qos: EndpointQos,
     ) -> Result<(), ApiError> {
-        let metadata = match self.metadata_for(type_support) {
+        let metadata = match self.metadata_for(type_support, type_hash) {
             Ok(meta) => meta,
             Err(ApiError::Config(_)) => {
                 if type_support.is_null() {
@@ -425,16 +412,18 @@ impl ForeignRmwContext {
             .unregister_publisher_endpoint(name, namespace_, topic, gid);
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the C entry point: one argument per wire field
     pub fn register_subscription_endpoint(
         &self,
         name: &str,
         namespace_: &str,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
         gid: [u8; RMW_GID_STORAGE_SIZE],
         qos: EndpointQos,
     ) -> Result<(), ApiError> {
-        let metadata = match self.metadata_for(type_support) {
+        let metadata = match self.metadata_for(type_support, type_hash) {
             Ok(meta) => meta,
             Err(ApiError::Config(_)) => {
                 if type_support.is_null() {
@@ -602,9 +591,41 @@ impl ForeignRmwContext {
         topic: &str,
         qos: &QoS,
     ) -> Result<*mut c_void, ApiError> {
+        self.create_reader_raw_of_kind(topic, qos, false)
+    }
+
+    /// `create_reader_raw_with_qos` for a ROS 2 service request or reply reader
+    /// (`ReaderBuilder::service_endpoint`).
+    pub fn create_service_reader_raw_with_qos(
+        &self,
+        topic: &str,
+        qos: &QoS,
+    ) -> Result<*mut c_void, ApiError> {
+        self.create_reader_raw_of_kind(topic, qos, true)
+    }
+
+    fn create_reader_raw_of_kind(
+        &self,
+        topic: &str,
+        qos: &QoS,
+        service: bool,
+    ) -> Result<*mut c_void, ApiError> {
         let qos = &classic_cdr_qos(qos);
         let participant = self.ctx.participant();
-        let reader = {
+        let reader = if service {
+            let builder = participant
+                .topic::<BytePayload>(topic)?
+                .reader()
+                .qos(qos.clone())
+                .with_type_name(self.service_type_name(topic));
+            // The same TypeObject the plain path announces for a bound topic.
+            #[cfg(feature = "xtypes")]
+            let builder = match self.topic_type_handle(topic) {
+                Some(handle) => builder.with_type_object_override(handle.complete.clone()),
+                None => builder,
+            };
+            builder.service_endpoint().build()?
+        } else {
             #[cfg(feature = "xtypes")]
             if let Some(handle) = self.topic_type_handle(topic) {
                 participant.create_reader_with_type::<BytePayload>(
@@ -647,50 +668,8 @@ impl ForeignRmwContext {
             readers.entry(topic.to_string()).or_default().push(raw);
         }
         self.register_reader_status(raw, status);
-
-        // Attach SHM reader if a writer segment exists for this topic
-        #[cfg(target_os = "linux")]
-        if qos.reliability == Reliability::BestEffort {
-            let domain_id = participant.domain_id();
-            let guid = topic_to_shm_guid(topic);
-            let seg_name = shm::segment_name(domain_id, &guid);
-            let bucket = shm::TopicNotify::bucket_for_guid(&guid);
-            // `None` = this segment cannot be authenticated, so the attach is
-            // refused. Deliberate and NOT a silent downgrade.
-            //
-            // The segment name here is derived from the TOPIC
-            // (`topic_to_shm_guid`), so any process publishing the same topic
-            // computes the same name and there is no discovery exchange on
-            // this path to carry the owner nonce that the discovery-driven
-            // path uses (transport::shm::local_nonce, published in the SHM
-            // capability). The name is not a secret - the topic is not - so
-            // nothing here distinguishes the real writer's segment from one
-            // planted by any local process, whose bytes would then be handed
-            // to this reader as though the peer had sent them.
-            //
-            // Refusing keeps the C rmw binding on its ordinary path. Making
-            // this work again needs a way for the two sides to share a secret,
-            // which is a design question and not a parameter.
-            match ShmRingReader::attach(&seg_name, DEFAULT_RING_CAPACITY, bucket, None) {
-                Ok(shm_reader) => {
-                    log::info!(
-                        "[SHM] Attached reader to segment '{}' for topic '{}'",
-                        seg_name,
-                        topic
-                    );
-                    if let Ok(mut shm_map) = self.shm_readers_by_topic.write() {
-                        shm_map
-                            .entry(topic.to_string())
-                            .or_insert_with(|| Mutex::new(Vec::new()))
-                            .get_mut()
-                            .map(|v| v.push(shm_reader))
-                            .ok();
-                    }
-                }
-                Err(e) => {
-                    log::debug!("[SHM] No segment for '{}' (will use RTPS): {}", topic, e);
-                }
-            }
+        if service {
+            crate::note_service_reader(raw);
         }
 
         Ok(raw)
@@ -733,7 +712,7 @@ impl ForeignRmwContext {
         if let Ok(readers) = self.reader_ptrs_by_topic.lock() {
             if let Some(reader_list) = readers.get(topic) {
                 for &reader_ptr in reader_list {
-                    let reader_ref = unsafe { &*reader_ptr.cast::<DataReader<BytePayload>>() };
+                    let reader_ref = unsafe { plain_reader(reader_ptr.cast_mut().cast()) };
                     reader_ref.bind_to_writer(Arc::clone(&merger));
                 }
             }
@@ -745,14 +724,57 @@ impl ForeignRmwContext {
         Ok(Box::into_raw(Box::new(writer)).cast::<c_void>())
     }
 
+    /// The type name a service endpoint announces: the type its topic is bound
+    /// to, else the placeholder of byte-payload endpoints.
+    fn service_type_name(&self, topic: &str) -> String {
+        #[cfg(feature = "xtypes")]
+        if let Some(handle) = self.topic_type_handle(topic) {
+            return handle.fqn.to_string();
+        }
+        let _ = topic;
+        hdds::PLACEHOLDER_TYPE_NAME.to_string()
+    }
+
     pub fn create_writer_raw_with_qos(
         &self,
         topic: &str,
         qos: &QoS,
     ) -> Result<*mut c_void, ApiError> {
+        self.create_writer_raw_of_kind(topic, qos, false)
+    }
+
+    /// `create_writer_raw_with_qos` for a ROS 2 service request or reply writer
+    /// (`WriterBuilder::service_endpoint`): its samples are service frames.
+    pub fn create_service_writer_raw_with_qos(
+        &self,
+        topic: &str,
+        qos: &QoS,
+    ) -> Result<*mut c_void, ApiError> {
+        self.create_writer_raw_of_kind(topic, qos, true)
+    }
+
+    fn create_writer_raw_of_kind(
+        &self,
+        topic: &str,
+        qos: &QoS,
+        service: bool,
+    ) -> Result<*mut c_void, ApiError> {
         let qos = &classic_cdr_qos(qos);
         let participant = self.ctx.participant();
-        let writer = {
+        let writer = if service {
+            let builder = participant
+                .topic::<BytePayload>(topic)?
+                .writer()
+                .qos(qos.clone())
+                .with_type_name(self.service_type_name(topic));
+            // The same TypeObject the plain path announces for a bound topic.
+            #[cfg(feature = "xtypes")]
+            let builder = match self.topic_type_handle(topic) {
+                Some(handle) => builder.with_type_object_override(handle.complete.clone()),
+                None => builder,
+            };
+            builder.service_endpoint().build()?
+        } else {
             #[cfg(feature = "xtypes")]
             if let Some(handle) = self.topic_type_handle(topic) {
                 participant.create_writer_with_type::<BytePayload>(
@@ -785,7 +807,7 @@ impl ForeignRmwContext {
         if let Ok(readers) = self.reader_ptrs_by_topic.lock() {
             if let Some(reader_list) = readers.get(topic) {
                 for &reader_ptr in reader_list {
-                    let reader_ref = unsafe { &*reader_ptr.cast::<DataReader<BytePayload>>() };
+                    let reader_ref = unsafe { plain_reader(reader_ptr.cast_mut().cast()) };
                     reader_ref.bind_to_writer(Arc::clone(&merger));
                 }
             }
@@ -797,33 +819,6 @@ impl ForeignRmwContext {
                 .push(Arc::clone(&merger));
         }
 
-        // Create SHM ring buffer for inter-process delivery (BestEffort only)
-        #[cfg(target_os = "linux")]
-        if qos.reliability == Reliability::BestEffort {
-            let domain_id = participant.domain_id();
-            let guid = topic_to_shm_guid(topic);
-            let seg_name = shm::segment_name(domain_id, &guid);
-            // Clean up any stale segment from a previous run
-            let _ = shm::ShmSegment::unlink(&seg_name);
-            match ShmRingWriter::create(&seg_name, DEFAULT_RING_CAPACITY, &guid) {
-                Ok(shm_writer) => {
-                    log::info!("[SHM] Created segment '{}' for topic '{}'", seg_name, topic);
-                    if let Ok(mut shm_map) = self.shm_writers.write() {
-                        shm_map.insert(topic.to_string(), Mutex::new(shm_writer));
-                    }
-                    // Pre-populate reader map for late reader attachment
-                    if let Ok(mut readers) = self.shm_readers_by_topic.write() {
-                        readers
-                            .entry(topic.to_string())
-                            .or_insert_with(|| Mutex::new(Vec::new()));
-                    }
-                }
-                Err(e) => {
-                    log::warn!("[SHM] Failed to create segment for '{}': {}", topic, e);
-                }
-            }
-        }
-
         Ok(Box::into_raw(Box::new(writer)).cast::<c_void>())
     }
 
@@ -832,6 +827,7 @@ impl ForeignRmwContext {
         &self,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
     ) -> Result<(), ApiError> {
         if type_support.is_null() {
             return Err(ApiError::Config(String::new()));
@@ -846,7 +842,7 @@ impl ForeignRmwContext {
                 let participant = self.ctx.participant();
                 let handle = unsafe {
                     participant
-                        .register_type_from_type_support_default(type_support)
+                        .register_type_from_type_support_default(type_support, type_hash)
                         .map_err(map_rosidl_error)?
                 };
                 registry.insert(type_support, Arc::clone(&handle));
@@ -870,6 +866,7 @@ impl ForeignRmwContext {
         &self,
         topic: &str,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
     ) -> Result<(), ApiError> {
         Err(ApiError::Unsupported)
     }
@@ -889,19 +886,6 @@ impl ForeignRmwContext {
                 let _ = Box::from_raw(writer_mut);
             }
             self.ctx.unregister_writer(&topic);
-
-            // Cleanup SHM segment for this topic
-            #[cfg(target_os = "linux")]
-            if let Ok(mut shm_map) = self.shm_writers.write() {
-                if let Some(writer_mutex) = shm_map.remove(&topic) {
-                    let shm_writer = writer_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = shm_writer.unlink() {
-                        log::debug!("[SHM] unlink failed for '{}': {}", topic, e);
-                    } else {
-                        log::info!("[SHM] Cleaned up segment for topic '{}'", topic);
-                    }
-                }
-            }
         }
 
         Ok(())
@@ -918,110 +902,7 @@ impl ForeignRmwContext {
 
         let writer_ref = unsafe { &*writer_ptr.cast::<DataWriter<BytePayload>>() };
 
-        // Dual-write: RTPS (for network + discovery) + SHM (for inter-process same machine)
-        // RwLock::read() only contends with writer creation/removal, not other publishes.
-        #[cfg(target_os = "linux")]
-        let topic = writer_ref.topic_name();
-        #[cfg(target_os = "linux")]
-        if let Ok(shm_map) = self.shm_writers.read() {
-            if let Some(shm_mutex) = shm_map.get(topic) {
-                if let Ok(mut shm_writer) = shm_mutex.lock() {
-                    if let Err(e) = shm_writer.push(&payload.data) {
-                        log::debug!("[SHM] push failed for '{}': {}", topic, e);
-                    }
-                }
-            }
-        }
-
         writer_ref.write(payload)
-    }
-
-    /// Try to read from SHM ring for a topic: `Ok(Some(len))` when a message
-    /// was copied, `Ok(None)` when there is none, and `Err(len)` when the next
-    /// message is `len` bytes and `buf` is shorter (nothing is consumed).
-    ///
-    /// Always `Ok(None)` off Linux: the shim has no ring there (lane W1R).
-    #[cfg(not(target_os = "linux"))]
-    pub fn try_shm_take(
-        &self,
-        _topic: &str,
-        _buf: &mut [u8],
-    ) -> std::result::Result<Option<usize>, usize> {
-        Ok(None)
-    }
-
-    /// Try to read from SHM ring for a topic (same contract as the
-    /// non-Linux form above). A message that does not fit `buf` is refused
-    /// with its length and stays in the ring, so the reader does not stall.
-    /// Every ring of the topic is looked at: a refusal on one ring does not
-    /// hide a message that fits on another; the refusal is reported only when
-    /// no ring offers a message that fits.
-    #[cfg(target_os = "linux")]
-    pub fn try_shm_take(
-        &self,
-        topic: &str,
-        buf: &mut [u8],
-    ) -> std::result::Result<Option<usize>, usize> {
-        let mut refused = None;
-        if let Ok(shm_map) = self.shm_readers_by_topic.read() {
-            if let Some(readers_mutex) = shm_map.get(topic) {
-                if let Ok(mut readers) = readers_mutex.try_lock() {
-                    for reader in readers.iter_mut() {
-                        match reader.try_pop_sized(buf) {
-                            Ok(Some(len)) => return Ok(Some(len)),
-                            Ok(None) => {}
-                            Err(needed) => {
-                                refused.get_or_insert(needed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        match refused {
-            Some(needed) => Err(needed),
-            None => Ok(None),
-        }
-    }
-
-    /// Consume the next SHM message of `topic` that is longer than `max_len`,
-    /// without copying it, and return its length. Messages that fit are never
-    /// touched. `None` when no ring of the topic holds such a message.
-    #[cfg(target_os = "linux")]
-    pub fn shm_skip_oversize(&self, topic: &str, max_len: usize) -> Option<usize> {
-        let shm_map = self.shm_readers_by_topic.read().ok()?;
-        let readers_mutex = shm_map.get(topic)?;
-        let mut readers = readers_mutex.try_lock().ok()?;
-        readers
-            .iter_mut()
-            .find_map(|reader| reader.discard_if_longer(max_len))
-    }
-
-    /// Same as the Linux form: the shim has no ring off Linux.
-    #[cfg(not(target_os = "linux"))]
-    pub fn shm_skip_oversize(&self, _topic: &str, _max_len: usize) -> Option<usize> {
-        None
-    }
-
-    /// Check if any SHM data is available for a topic (non-blocking poll).
-    ///
-    /// Always `false` off Linux: the shim has no ring there (lane W1R).
-    #[cfg(not(target_os = "linux"))]
-    pub fn shm_has_data(&self, _topic: &str) -> bool {
-        false
-    }
-
-    /// Check if any SHM data is available for a topic (non-blocking poll).
-    #[cfg(target_os = "linux")]
-    pub fn shm_has_data(&self, topic: &str) -> bool {
-        if let Ok(shm_map) = self.shm_readers_by_topic.read() {
-            if let Some(readers_mutex) = shm_map.get(topic) {
-                if let Ok(readers) = readers_mutex.try_lock() {
-                    return readers.iter().any(|r| r.has_data());
-                }
-            }
-        }
-        false
     }
 
     pub fn register_graph_guard_ptr(&self, raw_ptr: *const GuardCondition) {
@@ -1193,7 +1074,7 @@ impl ForeignRmwContext {
 
         self.unregister_reader_status(reader_ptr);
         unsafe {
-            let reader_ref = &*reader_ptr.cast::<DataReader<BytePayload>>();
+            let reader_ref = plain_reader(reader_ptr.cast_mut().cast());
             let topic = reader_ref.topic_name().to_string();
             // Unregister from topic registry FIRST to stop intra-process delivery,
             // then remove from tracking, then drop the reader.
@@ -1202,11 +1083,6 @@ impl ForeignRmwContext {
                 if let Some(list) = readers.get_mut(&topic) {
                     list.retain(|&p| p != reader_ptr);
                 }
-            }
-            // Clean up SHM readers for this topic to prevent stale accumulation.
-            #[cfg(target_os = "linux")]
-            if let Ok(mut shm_map) = self.shm_readers_by_topic.write() {
-                shm_map.remove(&topic);
             }
             if let crate::listener::Detached::Free = crate::listener::reader_listener_detach(
                 reader_ptr.cast::<crate::HddsDataReader>().cast_mut(),
@@ -1229,7 +1105,7 @@ impl ForeignRmwContext {
             merged.insert(
                 entry.name.clone(),
                 (
-                    normalize_ros_type_name(&entry.type_name),
+                    ros_type_name_from_dds(&entry.type_name),
                     entry.writer_count,
                     entry.reader_count,
                 ),
@@ -1239,7 +1115,7 @@ impl ForeignRmwContext {
         if let Ok(discovered) = self.ctx.participant().discover_topics() {
             for topic in discovered {
                 let name = topic.name;
-                let type_name = normalize_ros_type_name(&topic.type_name);
+                let type_name = ros_type_name_from_dds(&topic.type_name);
                 let writer_count = u32::try_from(topic.publisher_count).unwrap_or(u32::MAX);
                 let reader_count = u32::try_from(topic.subscriber_count).unwrap_or(u32::MAX);
 
@@ -1283,11 +1159,77 @@ impl ForeignRmwContext {
     }
 }
 
-fn normalize_ros_type_name(type_name: &str) -> String {
-    if type_name.contains("::") {
-        type_name.replace("::", "/")
+/// Converts a DDS type name to the ROS form used by the rmw layer.
+///
+/// A name of the shape `<ns>::dds_::<Name>_` becomes `<ns with "::" as "/">/<Name>`; with an
+/// empty namespace (`dds_::<Name>_`) the result is `<Name>`. A service request or response keeps
+/// its `_Request` or `_Response` suffix. Any other name is not a ROS type name and is returned
+/// unchanged.
+pub(crate) fn ros_type_name_from_dds(dds_type: &str) -> String {
+    const MARKER: &str = "::dds_::";
+    const BARE_MARKER: &str = "dds_::";
+
+    let (namespace, rest) = if let Some(rest) = dds_type.strip_prefix(BARE_MARKER) {
+        ("", rest)
+    } else if let Some(at) = dds_type.find(MARKER) {
+        (&dds_type[..at], &dds_type[at + MARKER.len()..])
     } else {
-        type_name.to_string()
+        return dds_type.to_string();
+    };
+
+    match rest.strip_suffix('_') {
+        Some(name) if !name.is_empty() => {
+            if namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{name}", namespace.replace("::", "/"))
+            }
+        }
+        _ => dds_type.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod ros_type_name_tests {
+    use super::ros_type_name_from_dds;
+
+    #[test]
+    fn message_type_loses_the_dds_decoration() {
+        assert_eq!(
+            ros_type_name_from_dds("std_msgs::msg::dds_::String_"),
+            "std_msgs/msg/String"
+        );
+    }
+
+    #[test]
+    fn service_request_keeps_its_suffix() {
+        assert_eq!(
+            ros_type_name_from_dds("example_interfaces::srv::dds_::AddTwoInts_Request_"),
+            "example_interfaces/srv/AddTwoInts_Request"
+        );
+    }
+
+    #[test]
+    fn empty_namespace_yields_the_bare_name() {
+        assert_eq!(ros_type_name_from_dds("dds_::Bare_"), "Bare");
+    }
+
+    #[test]
+    fn names_outside_the_ros_shape_are_unchanged() {
+        assert_eq!(ros_type_name_from_dds("RawBytes"), "RawBytes");
+        assert_eq!(ros_type_name_from_dds("a::b"), "a::b");
+        assert_eq!(
+            ros_type_name_from_dds("std_msgs::msg::String"),
+            "std_msgs::msg::String"
+        );
+        assert_eq!(
+            ros_type_name_from_dds("std_msgs::msg::dds_::String"),
+            "std_msgs::msg::dds_::String"
+        );
+        assert_eq!(
+            ros_type_name_from_dds("pkg::msg::dds_::_"),
+            "pkg::msg::dds_::_"
+        );
     }
 }
 
@@ -1295,6 +1237,8 @@ impl ForeignRmwWaitSet {
     pub fn new(ctx: Arc<ForeignRmwContext>) -> Self {
         Self {
             ctx,
+            core: RmwWaitSet::new(),
+            attached: Mutex::new(HashMap::new()),
             reader_keys: Mutex::new(HashMap::new()),
         }
     }
@@ -1303,92 +1247,160 @@ impl ForeignRmwWaitSet {
         &self.ctx
     }
 
-    /// Register a reader in this waitset's filter map so `wait()` will report it.
-    /// If the reader was already attached to the context (via `rmw_create_subscription`),
-    /// we reuse its existing ConditionKey.  Otherwise we auto-attach via the
-    /// reader's status condition stored during `create_reader_raw`.
+    /// Attaches a reader's status condition to this wait set's core, so `wait()`
+    /// reports it. Attaching a reader already attached here does nothing.
+    /// The context keeps its own attachment for the reader's lifetime.
     pub fn attach_reader(&self, reader_ptr: *const c_void) -> Result<(), ApiError> {
-        let key = {
-            let ctx_map = self
-                .ctx()
-                .reader_map
-                .lock()
-                .map_err(|_| ApiError::WouldBlock)?;
-            ctx_map.get(&reader_ptr).copied()
-        };
+        let status = self.ctx().status_for_reader(reader_ptr)?;
+        let mut attached = self.attached.lock().map_err(|_| ApiError::WouldBlock)?;
+        let mut reader_keys = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
+        if reader_keys.contains_key(&reader_ptr) {
+            return Ok(());
+        }
+        let handle = self.core.attach_status(status)?;
+        let key = handle.key();
+        attached.insert(
+            key,
+            Attachment {
+                handle,
+                holders: 1,
+                guard: false,
+            },
+        );
+        reader_keys.insert(reader_ptr, key);
+        Ok(())
+    }
 
-        let key = match key {
-            Some(k) => k,
-            None => {
-                // Auto-attach: look up the status condition and register with the context
-                let status = self.ctx().status_for_reader(reader_ptr)?;
-                let raw_ptr = Arc::as_ptr(&status);
-                self.ctx().attach_reader(reader_ptr, status, raw_ptr)?
+    /// Attaches a guard condition to this wait set's core. Returns the key of the
+    /// attachment; it stays attached until `detach_condition` is called with it.
+    /// Attaching a guard that this wait set already holds adds one holder and
+    /// returns the same key; the core sees a single attachment.
+    pub fn attach_guard(&self, guard: &Arc<GuardCondition>) -> Result<ConditionKey, ApiError> {
+        let key = guard.condition_id();
+        let mut attached = self.attached.lock().map_err(|_| ApiError::WouldBlock)?;
+        if let Some(entry) = attached.get_mut(&key) {
+            if !entry.guard {
+                return Err(ApiError::Config(
+                    "guard condition key is already held by a reader attachment".to_string(),
+                ));
             }
+            entry.holders += 1;
+            return Ok(key);
+        }
+        let handle = self.core.attach_guard(guard)?;
+        attached.insert(
+            key,
+            Attachment {
+                handle,
+                holders: 1,
+                guard: true,
+            },
+        );
+        Ok(key)
+    }
+
+    /// Releases one holder of an attachment of this wait set by key (a guard, a
+    /// reader or the graph guard). The condition leaves the core with its last holder.
+    pub fn detach_condition(&self, key: ConditionKey) -> Result<(), ApiError> {
+        let mut attached = self.attached.lock().map_err(|_| ApiError::WouldBlock)?;
+        let mut reader_keys = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
+        let Some(entry) = attached.get_mut(&key) else {
+            return Err(ApiError::Config(String::new()));
         };
-
-        let mut map = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
-        map.insert(reader_ptr, key);
-        Ok(())
+        entry.holders -= 1;
+        if entry.holders > 0 {
+            return Ok(());
+        }
+        reader_keys.retain(|_, attached_key| *attached_key != key);
+        match attached.remove(&key) {
+            Some(entry) => entry.handle.detach(),
+            None => Ok(()),
+        }
     }
 
-    /// Unregister a reader from this waitset's filter map.
-    /// Does NOT detach from the context -- the context owns the attachment lifetime.
+    /// Detaches a reader from this wait set. The context keeps its own attachment.
     pub fn detach_reader(&self, reader_ptr: *const c_void) -> Result<(), ApiError> {
-        let mut map = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
-        map.remove(&reader_ptr);
-        Ok(())
+        let key = {
+            let reader_keys = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
+            reader_keys.get(&reader_ptr).copied()
+        };
+        match key {
+            Some(key) => self.detach_condition(key),
+            None => Ok(()),
+        }
     }
 
-    pub fn wait(&self, timeout: Option<Duration>) -> Result<(Vec<*const c_void>, bool), ApiError> {
-        let hits = self.ctx().wait(timeout)?;
+    /// Waits until an attachment of this wait set triggers and returns the keys
+    /// that triggered. Only what was attached to this wait set is watched: the
+    /// graph guard is watched when, and only when, the caller attached it.
+    pub fn wait_keys(&self, timeout: Option<Duration>) -> Result<Vec<ConditionKey>, ApiError> {
+        self.core.wait(timeout)
+    }
 
-        let map = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
-        let mut readers = Vec::new();
-        let mut guard_hit = false;
+    /// Waits and reports what this wait woke: the triggered readers, the keys of
+    /// the attached guards that fired, and whether one of them is the graph guard.
+    pub fn wait_report(&self, timeout: Option<Duration>) -> Result<WaitReport, ApiError> {
+        let keys = self.wait_keys(timeout)?;
+        let graph_key = self.ctx().graph_guard_key();
 
-        for hit in hits {
-            if hit.key == self.ctx().graph_guard_key() {
-                guard_hit = true;
+        let reader_keys = self.reader_keys.lock().map_err(|_| ApiError::WouldBlock)?;
+        let mut report = WaitReport {
+            readers: Vec::new(),
+            graph: false,
+            guards: Vec::new(),
+        };
+        for key in keys {
+            if let Some((&ptr, _)) = reader_keys.iter().find(|(_, k)| **k == key) {
+                report.readers.push(ptr);
                 continue;
             }
-
-            if let Some(reader_ptr) = hit.reader_ptr {
-                if map.contains_key(&reader_ptr) {
-                    readers.push(reader_ptr);
-                    continue;
-                }
+            if key == graph_key {
+                report.graph = true;
             }
-
-            if let Some((&ptr, _)) = map.iter().find(|(_, key)| **key == hit.key) {
-                readers.push(ptr);
-            }
+            report.guards.push(key);
         }
 
-        Ok((readers, guard_hit))
+        Ok(report)
     }
 
+    /// Drops every attachment of this wait set. Each handle detaches its condition
+    /// from this wait set's core only.
     pub fn detach_all(&self) {
-        // Collect and clear under the lock, then release it BEFORE calling
-        // context methods that acquire ctx.registry / ctx.reader_map.
-        // This avoids an AB/BA deadlock with attach_reader() which acquires
-        // ctx.reader_map then self.reader_keys.
-        let snapshot: Vec<(*const c_void, ConditionKey)> = {
-            let mut keys = match self.reader_keys.lock() {
+        let handles: Vec<ConditionHandle> = {
+            let mut attached = match self.attached.lock() {
                 Ok(lock) => lock,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let snap: Vec<_> = keys.iter().map(|(&r, &k)| (r, k)).collect();
-            keys.clear();
-            snap
+            attached.drain().map(|(_, entry)| entry.handle).collect()
         };
-
-        for (reader_ptr, key) in snapshot {
-            let _ = self.ctx().detach_condition(key);
-            let _ = self.ctx().detach_reader(reader_ptr);
+        match self.reader_keys.lock() {
+            Ok(mut keys) => keys.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
         }
+        drop(handles);
     }
 }
+
+#[cfg(test)]
+mod wait_set_tests;
+
+#[cfg(test)]
+mod attach_pins_tests;
+
+#[cfg(test)]
+mod guard_consume_tests;
+
+#[cfg(test)]
+mod graph_guard_pins_tests;
+
+#[cfg(test)]
+mod service_take_tests;
+
+#[cfg(test)]
+mod untimed_wait_tests;
+
+#[cfg(test)]
+mod service_send_tests;
 
 pub fn map_api_error(err: ApiError) -> HddsError {
     match err {
@@ -1689,6 +1701,14 @@ enum DeserializeError {
     MissingIntrospection,
     MissingGetFunction,
     StringAssignFailed,
+    /// The C++ runtime table is not registered, so C++ objects cannot be walked.
+    CppRuntimeUnavailable,
+    /// A nested message has a different flavour from the walk it belongs to.
+    MixedFlavour,
+    /// A C++ member has no accessor the walker can use.
+    MissingAccessor(&'static str),
+    /// The C++ runtime reported an allocation failure (or a throw).
+    AllocFailed,
     Rosidl(RosidlError),
 }
 
@@ -1716,6 +1736,14 @@ impl fmt::Display for DeserializeError {
             DeserializeError::StringAssignFailed => {
                 write!(f, "failed to assign string buffer")
             }
+            DeserializeError::CppRuntimeUnavailable => {
+                write!(f, "C++ message types need the rmw_hdds C++ runtime")
+            }
+            DeserializeError::MixedFlavour => {
+                write!(f, "C and C++ introspection mixed in one message")
+            }
+            DeserializeError::MissingAccessor(reason) => write!(f, "missing accessor: {reason}"),
+            DeserializeError::AllocFailed => write!(f, "C++ runtime allocation failed"),
             DeserializeError::Rosidl(err) => write!(f, "rosidl error: {:?}", err),
         }
     }
@@ -1723,9 +1751,11 @@ impl fmt::Display for DeserializeError {
 
 fn map_deserialize_error(err: DeserializeError) -> ApiError {
     match err {
-        DeserializeError::UnsupportedType(_) | DeserializeError::LengthExceeded(_) => {
-            ApiError::Unsupported
-        }
+        DeserializeError::UnsupportedType(_)
+        | DeserializeError::LengthExceeded(_)
+        | DeserializeError::CppRuntimeUnavailable
+        | DeserializeError::MixedFlavour
+        | DeserializeError::MissingAccessor(_) => ApiError::Unsupported,
         _ => ApiError::SerializationError,
     }
 }
@@ -1738,6 +1768,10 @@ enum SerializeError {
     MissingIntrospection,
     MissingSizeFunction,
     MissingGetFunction,
+    CppRuntimeUnavailable,
+    MixedFlavour,
+    MissingAccessor(&'static str),
+    AllocFailed,
     Rosidl(RosidlError),
 }
 
@@ -1759,6 +1793,10 @@ impl From<DeserializeError> for SerializeError {
             DeserializeError::StringAssignFailed => {
                 SerializeError::UnsupportedType("string assignment failed")
             }
+            DeserializeError::CppRuntimeUnavailable => SerializeError::CppRuntimeUnavailable,
+            DeserializeError::MixedFlavour => SerializeError::MixedFlavour,
+            DeserializeError::MissingAccessor(reason) => SerializeError::MissingAccessor(reason),
+            DeserializeError::AllocFailed => SerializeError::AllocFailed,
             DeserializeError::Rosidl(err) => SerializeError::Rosidl(err),
         }
     }
@@ -1777,6 +1815,14 @@ impl fmt::Display for SerializeError {
             SerializeError::MissingGetFunction => {
                 write!(f, "missing accessor for sequence element")
             }
+            SerializeError::CppRuntimeUnavailable => {
+                write!(f, "C++ message types need the rmw_hdds C++ runtime")
+            }
+            SerializeError::MixedFlavour => {
+                write!(f, "C and C++ introspection mixed in one message")
+            }
+            SerializeError::MissingAccessor(reason) => write!(f, "missing accessor: {reason}"),
+            SerializeError::AllocFailed => write!(f, "C++ runtime allocation failed"),
             SerializeError::Rosidl(err) => write!(f, "rosidl error: {:?}", err),
         }
     }
@@ -1791,7 +1837,12 @@ fn map_serialize_error(err: SerializeError) -> ApiError {
         | SerializeError::MissingSizeFunction
         | SerializeError::MissingGetFunction => ApiError::Config(String::new()),
         SerializeError::Rosidl(err) => map_deserialize_error(DeserializeError::from(err)),
-        SerializeError::BufferOverflow => ApiError::SerializationError,
+        SerializeError::CppRuntimeUnavailable
+        | SerializeError::MixedFlavour
+        | SerializeError::MissingAccessor(_) => ApiError::Unsupported,
+        SerializeError::BufferOverflow | SerializeError::AllocFailed => {
+            ApiError::SerializationError
+        }
     }
 }
 
@@ -1862,12 +1913,15 @@ impl CdrWriter {
 
 struct MetadataCache {
     entries: HashMap<*const rosidl_message_type_support_t, Arc<RosMessageMetadata>>,
+    /// Flavour of the walk. The root handle decides it; every nested handle must match.
+    flavour: Option<TypesupportFlavour>,
 }
 
 impl MetadataCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            flavour: None,
         }
     }
 
@@ -1884,10 +1938,48 @@ impl MetadataCache {
         }
 
         let metadata = RosMessageMetadata::from_type_support(ts).map_err(DeserializeError::from)?;
+        match self.flavour {
+            None => self.flavour = Some(metadata.flavour),
+            Some(flavour) if flavour != metadata.flavour => {
+                return Err(DeserializeError::MixedFlavour);
+            }
+            Some(_) => {}
+        }
         #[allow(clippy::arc_with_non_send_sync)]
         let arc = Arc::new(metadata);
         self.entries.insert(ts, Arc::clone(&arc));
         Ok(arc)
+    }
+}
+
+/// True when the walk runs over C++ objects.
+fn walk_is_cpp(cache: &MetadataCache) -> bool {
+    cache.flavour == Some(TypesupportFlavour::Cpp)
+}
+
+/// True when `type_support` carries the C++ introspection identifier.
+pub(crate) fn is_cpp_typesupport(type_support: *const rosidl_message_type_support_t) -> bool {
+    if type_support.is_null() {
+        return false;
+    }
+    // SAFETY: the caller passes a handle it received from the middleware; the
+    // identifier pointer is checked for null before it is read.
+    unsafe {
+        let identifier = (*type_support).typesupport_identifier;
+        !identifier.is_null()
+            && CStr::from_ptr(identifier).to_bytes() == b"rosidl_typesupport_introspection_cpp"
+    }
+}
+
+/// C-visible code for a walker error. Only C++ handles map `Unsupported` to
+/// `HDDS_UNSUPPORTED`; the C path keeps `map_api_error` unchanged.
+pub(crate) fn walk_error_code(
+    type_support: *const rosidl_message_type_support_t,
+    err: ApiError,
+) -> HddsError {
+    match err {
+        ApiError::Unsupported if is_cpp_typesupport(type_support) => HddsError::HddsUnsupported,
+        other => map_api_error(other),
     }
 }
 
@@ -1900,14 +1992,21 @@ pub fn deserialize_into_ros(
         return Err(ApiError::Config(String::new()));
     }
 
-    if data.is_empty() {
-        // Nothing to deserialize
-        return Ok(());
-    }
-
     unsafe {
         let mut cache = MetadataCache::new();
         let metadata = cache.get(type_support).map_err(map_deserialize_error)?;
+        if walk_is_cpp(&cache) && cpp_runtime().is_none() {
+            return Err(ApiError::Unsupported);
+        }
+        if data.is_empty() {
+            // Zero bytes decode only a message with no members. Any other
+            // message with an empty body is a short sample: refused, so no
+            // caller runs on a message it never received.
+            if (*metadata.members).member_count_ == 0 {
+                return Ok(());
+            }
+            return Err(map_deserialize_error(DeserializeError::BufferUnderflow));
+        }
         let mut cursor = CdrCursor::new(data);
         deserialize_message(&mut cursor, metadata.as_ref(), ros_message, &mut cache)
             .map_err(map_deserialize_error)
@@ -1928,6 +2027,9 @@ pub fn serialize_from_ros(
             .get(type_support)
             .map_err(SerializeError::from)
             .map_err(map_serialize_error)?;
+        if walk_is_cpp(&cache) && cpp_runtime().is_none() {
+            return Err(ApiError::Unsupported);
+        }
         let mut writer = CdrWriter::new();
         serialize_message(&mut writer, metadata.as_ref(), ros_message, &mut cache)
             .map_err(map_serialize_error)?;
@@ -1979,6 +2081,11 @@ unsafe fn serialize_fixed_array(
             serialize_value(writer, member, element, cache)?;
         }
         Ok(())
+    } else if walk_is_cpp(cache) {
+        // C++ storage has no pointer-arithmetic layout the walker may assume.
+        Err(SerializeError::MissingAccessor(
+            "c++ fixed array without get_const_function",
+        ))
     } else {
         let element_size = element_size(member, cache)?;
         for index in 0..size {
@@ -2005,19 +2112,57 @@ unsafe fn serialize_sequence(
         return Err(SerializeError::MissingSizeFunction);
     };
 
+    // The C++ path refuses an over-bound sequence before writing it. The C path
+    // keeps its bytes unchanged (see the follow-up on the C serialize-side bound).
+    if walk_is_cpp(cache) && member.is_upper_bound_ && len > member.array_size_ {
+        return Err(SerializeError::LengthExceeded("sequence exceeds bound"));
+    }
+
     let len_u32 = u32::try_from(len).map_err(|_| SerializeError::BufferOverflow)?;
     writer.write_u32(len_u32);
 
     for index in 0..len {
-        let element_ptr = if let Some(get_const_fn) = member.get_const_function {
-            get_const_fn(field_ptr, index)
-        } else if let Some(get_fn) = member.get_function {
-            get_fn(field_ptr as *mut c_void, index).cast()
-        } else {
-            return Err(SerializeError::MissingGetFunction);
-        };
-
-        serialize_value(writer, member, element_ptr, cache)?;
+        match (
+            member.get_const_function,
+            member.get_function,
+            member.fetch_function,
+        ) {
+            (Some(get_const_fn), _, _) => {
+                serialize_value(writer, member, get_const_fn(field_ptr, index), cache)?;
+            }
+            (None, Some(get_fn), _) => {
+                serialize_value(
+                    writer,
+                    member,
+                    get_fn(field_ptr as *mut c_void, index).cast(),
+                    cache,
+                )?;
+            }
+            // `std::vector<bool>` has no element pointer: read the bit through fetch.
+            (None, None, Some(fetch_fn))
+                if walk_is_cpp(cache) && member.type_id_ == ROS_TYPE_BOOLEAN =>
+            {
+                let runtime = cpp_runtime().ok_or(SerializeError::CppRuntimeUnavailable)?;
+                let mut value = MaybeUninit::<bool>::uninit();
+                if !(runtime.member_fetch)(
+                    fetch_fn as *const () as *const c_void,
+                    field_ptr,
+                    index,
+                    value.as_mut_ptr().cast(),
+                ) {
+                    return Err(SerializeError::MissingAccessor(
+                        "c++ sequence fetch refused",
+                    ));
+                }
+                serialize_value(writer, member, value.as_ptr().cast(), cache)?;
+            }
+            _ if walk_is_cpp(cache) => {
+                return Err(SerializeError::MissingAccessor(
+                    "c++ sequence element without accessor",
+                ));
+            }
+            _ => return Err(SerializeError::MissingGetFunction),
+        }
     }
 
     Ok(())
@@ -2081,14 +2226,36 @@ unsafe fn serialize_value(
             writer.write_u16(*(element_ptr as *const u16));
         }
         ROS_TYPE_STRING => {
-            let string = element_ptr as *const rosidl_runtime_c__String;
             writer.align(4);
-            serialize_string(writer, member, &*string)?;
+            if walk_is_cpp(cache) {
+                let runtime = cpp_runtime().ok_or(SerializeError::CppRuntimeUnavailable)?;
+                let mut data: *const c_char = ptr::null();
+                let mut len: usize = 0;
+                if !(runtime.string_read)(element_ptr, &mut data, &mut len) {
+                    return Err(SerializeError::MissingAccessor("c++ string read refused"));
+                }
+                serialize_string_bytes(writer, member, data.cast(), len)?;
+            } else {
+                let string = element_ptr as *const rosidl_runtime_c__String;
+                serialize_string(writer, member, &*string)?;
+            }
         }
         ROS_TYPE_WSTRING => {
-            let wstring = element_ptr as *const rosidl_runtime_c__U16String;
             writer.align(4);
-            serialize_wstring(writer, member, &*wstring)?;
+            if walk_is_cpp(cache) {
+                let runtime = cpp_runtime().ok_or(SerializeError::CppRuntimeUnavailable)?;
+                let mut data: *const u16 = ptr::null();
+                let mut len: usize = 0;
+                if !(runtime.u16string_read)(element_ptr, &mut data, &mut len) {
+                    return Err(SerializeError::MissingAccessor(
+                        "c++ u16string read refused",
+                    ));
+                }
+                serialize_wstring_units(writer, member, data, len)?;
+            } else {
+                let wstring = element_ptr as *const rosidl_runtime_c__U16String;
+                serialize_wstring(writer, member, &*wstring)?;
+            }
         }
         ROS_TYPE_MESSAGE => {
             let nested_ts = member.members_;
@@ -2106,22 +2273,32 @@ unsafe fn serialize_string(
     member: &rosidl_typesupport_introspection_c__MessageMember,
     string: &rosidl_runtime_c__String,
 ) -> Result<(), SerializeError> {
-    let len = string.size;
+    serialize_string_bytes(writer, member, string.data.cast(), string.size)
+}
+
+/// Writes a CDR string (length including the NUL, the bytes, the NUL) from
+/// characters the caller already read, whichever runtime owns them.
+unsafe fn serialize_string_bytes(
+    writer: &mut CdrWriter,
+    member: &rosidl_typesupport_introspection_c__MessageMember,
+    data: *const u8,
+    len: usize,
+) -> Result<(), SerializeError> {
     if member.string_upper_bound_ > 0 && len > member.string_upper_bound_ {
         return Err(SerializeError::LengthExceeded("string exceeds bound"));
     }
 
-    let data = if string.data.is_null() {
+    let bytes: &[u8] = if data.is_null() {
         &[]
     } else {
-        slice::from_raw_parts(string.data as *const u8, len)
+        slice::from_raw_parts(data, len)
     };
 
     let total = len.checked_add(1).ok_or(SerializeError::BufferOverflow)?;
     let len_u32 = u32::try_from(total).map_err(|_| SerializeError::BufferOverflow)?;
     writer.write_u32(len_u32);
 
-    writer.write_bytes(data);
+    writer.write_bytes(bytes);
     writer.write_u8(0);
 
     Ok(())
@@ -2132,22 +2309,31 @@ unsafe fn serialize_wstring(
     member: &rosidl_typesupport_introspection_c__MessageMember,
     string: &rosidl_runtime_c__U16String,
 ) -> Result<(), SerializeError> {
-    let len = string.size;
+    serialize_wstring_units(writer, member, string.data, string.size)
+}
+
+/// Writes a CDR wstring from UTF-16 units the caller already read.
+unsafe fn serialize_wstring_units(
+    writer: &mut CdrWriter,
+    member: &rosidl_typesupport_introspection_c__MessageMember,
+    data: *const u16,
+    len: usize,
+) -> Result<(), SerializeError> {
     if member.string_upper_bound_ > 0 && len > member.string_upper_bound_ {
         return Err(SerializeError::LengthExceeded("wstring exceeds bound"));
     }
 
-    let data = if string.data.is_null() {
+    let units: &[u16] = if data.is_null() {
         &[]
     } else {
-        slice::from_raw_parts(string.data, len)
+        slice::from_raw_parts(data, len)
     };
 
     let total = len.checked_add(1).ok_or(SerializeError::BufferOverflow)?;
     let len_u32 = u32::try_from(total).map_err(|_| SerializeError::BufferOverflow)?;
     writer.write_u32(len_u32);
     writer.align(2);
-    for value in data {
+    for value in units {
         writer.write_u16(*value);
     }
     writer.write_u16(0);
@@ -2196,6 +2382,10 @@ unsafe fn deserialize_fixed_array(
             deserialize_value(cursor, member, element, cache)?;
         }
         Ok(())
+    } else if walk_is_cpp(cache) {
+        Err(DeserializeError::MissingAccessor(
+            "c++ fixed array without get_function",
+        ))
     } else {
         let element_size = element_size(member, cache)?;
         for index in 0..size {
@@ -2219,7 +2409,18 @@ unsafe fn deserialize_sequence(
         return Err(DeserializeError::LengthExceeded("sequence exceeds bound"));
     }
 
-    if let Some(resize_fn) = member.resize_function {
+    if walk_is_cpp(cache) {
+        // The C++ resize returns void: it is called only through the runtime table.
+        let resize_fn = member
+            .resize_function
+            .ok_or(DeserializeError::MissingAccessor(
+                "c++ sequence without resize_function",
+            ))?;
+        let runtime = cpp_runtime().ok_or(DeserializeError::CppRuntimeUnavailable)?;
+        if !(runtime.sequence_resize)(resize_fn as *const () as *const c_void, field_ptr, len) {
+            return Err(DeserializeError::AllocFailed);
+        }
+    } else if let Some(resize_fn) = member.resize_function {
         if !resize_fn(field_ptr, len) {
             return Err(DeserializeError::ResizeFailed);
         }
@@ -2242,6 +2443,10 @@ unsafe fn deserialize_sequence(
             )?;
         }
         Ok(())
+    } else if walk_is_cpp(cache) {
+        Err(DeserializeError::MissingAccessor(
+            "c++ sequence without element accessor",
+        ))
     } else {
         Err(DeserializeError::MissingGetFunction)
     }
@@ -2442,15 +2647,23 @@ unsafe fn deserialize_value(
         }
         ROS_TYPE_STRING => {
             cursor.align(4)?;
-            deserialize_string(cursor, member, element_ptr as *mut rosidl_runtime_c__String)?;
+            if walk_is_cpp(cache) {
+                deserialize_string_cpp(cursor, member, element_ptr)?;
+            } else {
+                deserialize_string(cursor, member, element_ptr as *mut rosidl_runtime_c__String)?;
+            }
         }
         ROS_TYPE_WSTRING => {
             cursor.align(4)?;
-            deserialize_wstring(
-                cursor,
-                member,
-                element_ptr as *mut rosidl_runtime_c__U16String,
-            )?;
+            if walk_is_cpp(cache) {
+                deserialize_wstring_cpp(cursor, member, element_ptr)?;
+            } else {
+                deserialize_wstring(
+                    cursor,
+                    member,
+                    element_ptr as *mut rosidl_runtime_c__U16String,
+                )?;
+            }
         }
         ROS_TYPE_MESSAGE => {
             cursor.align(4)?;
@@ -2474,6 +2687,27 @@ unsafe fn decode_sequence_element_with_assign(
     assign_fn: unsafe extern "C" fn(*mut c_void, usize, *const c_void),
     cache: &mut MetadataCache,
 ) -> Result<(), DeserializeError> {
+    if walk_is_cpp(cache) {
+        // C++ sequences use the element accessors; only `std::vector<bool>` (no
+        // get_function) reaches the assign path, and its element is a bool.
+        if member.type_id_ != ROS_TYPE_BOOLEAN {
+            return Err(DeserializeError::UnsupportedType(
+                "c++ assign-only sequence of non-bool",
+            ));
+        }
+        let runtime = cpp_runtime().ok_or(DeserializeError::CppRuntimeUnavailable)?;
+        let mut value = MaybeUninit::<bool>::uninit();
+        deserialize_value(cursor, member, value.as_mut_ptr().cast(), cache)?;
+        if !(runtime.member_assign)(
+            assign_fn as *const () as *const c_void,
+            field_ptr,
+            index,
+            value.as_ptr().cast(),
+        ) {
+            return Err(DeserializeError::AllocFailed);
+        }
+        return Ok(());
+    }
     macro_rules! decode_scalar {
         ($ty:ty) => {{
             let mut value = MaybeUninit::<$ty>::uninit();
@@ -2586,6 +2820,64 @@ unsafe fn decode_sequence_element_with_assign(
             "assign-only sequence type unsupported",
         )),
     }
+}
+
+/// Decodes a CDR string into a `std::string` through the C++ runtime.
+unsafe fn deserialize_string_cpp(
+    cursor: &mut CdrCursor<'_>,
+    member: &rosidl_typesupport_introspection_c__MessageMember,
+    string_field: *mut c_void,
+) -> Result<(), DeserializeError> {
+    let runtime = cpp_runtime().ok_or(DeserializeError::CppRuntimeUnavailable)?;
+    let len = cursor.read_u32()? as usize;
+    let raw = cursor.read_bytes(len)?;
+    let content = if len > 0 && raw[len - 1] == 0 {
+        &raw[..len - 1]
+    } else {
+        raw
+    };
+
+    if member.string_upper_bound_ > 0 && content.len() > member.string_upper_bound_ {
+        return Err(DeserializeError::LengthExceeded("string exceeds bound"));
+    }
+
+    if !(runtime.string_assign)(string_field, content.as_ptr().cast(), content.len()) {
+        return Err(DeserializeError::AllocFailed);
+    }
+    Ok(())
+}
+
+/// Decodes a CDR wstring into a `std::u16string` through the C++ runtime.
+unsafe fn deserialize_wstring_cpp(
+    cursor: &mut CdrCursor<'_>,
+    member: &rosidl_typesupport_introspection_c__MessageMember,
+    string_field: *mut c_void,
+) -> Result<(), DeserializeError> {
+    let runtime = cpp_runtime().ok_or(DeserializeError::CppRuntimeUnavailable)?;
+    let char_count = cursor.read_u32()? as usize;
+    cursor.align(2)?;
+    let width = std::mem::size_of::<u16>();
+    let total_bytes = char_count
+        .checked_mul(width)
+        .ok_or(DeserializeError::UnsupportedType("wstring length overflow"))?;
+    let raw = cursor.read_bytes(total_bytes)?;
+
+    let mut values = Vec::with_capacity(char_count);
+    for chunk in raw.chunks_exact(width) {
+        values.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&0) = values.last() {
+        values.pop();
+    }
+
+    if member.string_upper_bound_ > 0 && values.len() > member.string_upper_bound_ {
+        return Err(DeserializeError::LengthExceeded("wstring exceeds bound"));
+    }
+
+    if !(runtime.u16string_assign)(string_field, values.as_ptr(), values.len()) {
+        return Err(DeserializeError::AllocFailed);
+    }
+    Ok(())
 }
 
 unsafe fn deserialize_string(
@@ -2727,7 +3019,7 @@ pub unsafe extern "C" fn hdds_rmw_deserialize_ros_message(
 
     match deserialize_into_ros(type_support, slice, ros_message) {
         Ok(()) => HddsError::HddsOk,
-        Err(err) => map_api_error(err),
+        Err(err) => walk_error_code(type_support, err),
     }
 }
 ///
@@ -2747,7 +3039,7 @@ pub unsafe extern "C" fn hdds_rmw_serialize_ros_message(
 
     let payload = match serialize_from_ros(type_support, ros_message) {
         Ok(payload) => payload,
-        Err(err) => return map_api_error(err),
+        Err(err) => return walk_error_code(type_support, err),
     };
 
     let len = payload.data.len();
@@ -2941,7 +3233,7 @@ pub unsafe extern "C" fn hdds_rmw_serialize_ros_message_encapsulated(
             capacity,
             out_len,
         ),
-        Err(err) => map_api_error(err),
+        Err(err) => walk_error_code(type_support, err),
     }
 }
 
@@ -2972,9 +3264,8 @@ pub unsafe extern "C" fn hdds_rmw_deserialize_ros_message_encapsulated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hdds::core::types::ROS_HASH_SIZE;
     use hdds::xtypes::builder::{
-        rosidl_runtime_c__message_initialization, rosidl_type_hash_t,
+        rosidl_runtime_c__message_initialization,
         rosidl_typesupport_introspection_c__MessageMembers,
     };
     #[cfg(target_os = "linux")]
@@ -3318,17 +3609,6 @@ mod tests {
         }
     }
 
-    static HASH_ZERO: rosidl_type_hash_t = rosidl_type_hash_t {
-        version: 1,
-        value: [0; ROS_HASH_SIZE],
-    };
-
-    unsafe extern "C" fn get_type_hash(
-        _ts: *const rosidl_message_type_support_t,
-    ) -> *const rosidl_type_hash_t {
-        &HASH_ZERO
-    }
-
     unsafe extern "C" fn nested_init(
         msg: *mut c_void,
         _init: rosidl_runtime_c__message_initialization,
@@ -3457,12 +3737,9 @@ mod tests {
         ));
 
         let nested_type_support = Box::leak(Box::new(rosidl_message_type_support_t {
-            typesupport_identifier: c"introspection_test".as_ptr(),
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
             data: nested_members as *const _ as *const c_void,
             func: None,
-            get_type_hash_func: Some(get_type_hash),
-            get_type_description_func: None,
-            get_type_description_sources_func: None,
         }));
 
         let container_members_array = Box::leak(Box::new([
@@ -3498,12 +3775,9 @@ mod tests {
         ));
 
         let container_type_support = Box::leak(Box::new(rosidl_message_type_support_t {
-            typesupport_identifier: c"introspection_test".as_ptr(),
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
             data: container_members as *const _ as *const c_void,
             func: None,
-            get_type_hash_func: Some(get_type_hash),
-            get_type_description_func: None,
-            get_type_description_sources_func: None,
         }));
 
         let mut cache = MetadataCache::new();
@@ -3534,76 +3808,51 @@ mod tests {
         }
     }
 
-    /// The C rmw binding does not attach a SHM reader; this test asserts that
-    /// refusal.
-    ///
-    /// `create_reader_raw_with_qos` calls `ShmRingReader::attach(.., None)` -
-    /// no expected owner - because the segment name on this path is derived
-    /// from the TOPIC and there is no discovery exchange to carry the writer's
-    /// nonce. A reader with no expected nonce is refused, on purpose: the
-    /// topic is not a secret, so nothing would distinguish the real writer's
-    /// segment from one planted by any local process.
-    ///
-    /// Making the C path deliver over SHM needs the two sides to share a
-    /// secret, which is a design question, not a parameter. Until then the
-    /// binding stays on RTPS and this test pins that contract.
+    /// A body with no bytes at all cannot be read as a message that has
+    /// members: the take must refuse the sample, so no caller runs on a
+    /// zero-filled message the wire never described.
     #[test]
-    #[cfg(target_os = "linux")]
-    fn test_shm_reader_is_refused_without_an_owner_nonce() {
-        let ctx = ForeignRmwContext::from_builder(Participant::builder("test_shm_rt")).unwrap();
-
-        let qos = QoS::default(); // BestEffort by default
-        let writer_ptr = ctx
-            .create_writer_raw_with_qos("shm_test_topic", &qos)
-            .unwrap();
-        assert!(!writer_ptr.is_null());
-
-        // The WRITER side still creates its segment.
-        {
-            let shm_map = ctx.shm_writers.read().unwrap();
-            assert!(
-                shm_map.contains_key("shm_test_topic"),
-                "SHM writer should still be created for a BestEffort topic"
-            );
+    fn empty_body_is_refused_for_a_message_with_members() {
+        #[repr(C)]
+        struct TwoInt64 {
+            a: i64,
+            b: i64,
         }
 
-        let reader_ptr = ctx
-            .create_reader_raw_with_qos("shm_test_topic", &qos)
-            .unwrap();
-        assert!(!reader_ptr.is_null());
+        let mut member_a = make_member(ROS_TYPE_INT64);
+        member_a.name_ = c"a".as_ptr();
+        member_a.offset_ = 0;
+        let mut member_b = make_member(ROS_TYPE_INT64);
+        member_b.name_ = c"b".as_ptr();
+        member_b.offset_ = 8;
+        let members_array = Box::leak(Box::new([member_a, member_b]));
+        let members = Box::leak(Box::new(
+            rosidl_typesupport_introspection_c__MessageMembers {
+                message_namespace_: c"test".as_ptr(),
+                message_name_: c"TwoInt64".as_ptr(),
+                member_count_: 2,
+                size_of_: std::mem::size_of::<TwoInt64>(),
+                members_: members_array.as_ptr(),
+                init_function: None,
+                fini_function: None,
+            },
+        ));
+        let type_support = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
+            data: members as *const _ as *const c_void,
+            func: None,
+        };
 
-        // The READER side is refused: either no entry at all, or an empty one.
-        {
-            let shm_map = ctx.shm_readers_by_topic.read().unwrap();
-            let attached = shm_map
-                .get("shm_test_topic")
-                .map(|readers| readers.lock().unwrap().len())
-                .unwrap_or(0);
-            assert_eq!(
-                attached, 0,
-                "a reader with no expected owner nonce must be refused"
-            );
-        }
-
-        // And therefore nothing is delivered over shared memory on this path.
-        let payload = BytePayload::to_write(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
-        let _ = ctx.publish_writer(writer_ptr, &payload);
-        let mut buf = [0u8; 4096];
-        assert!(
-            matches!(ctx.try_shm_take("shm_test_topic", &mut buf), Ok(None)),
-            "no SHM reader is attached, so a take must yield nothing"
+        let mut message = TwoInt64 { a: 0, b: 0 };
+        let result = deserialize_into_ros(
+            &type_support as *const _,
+            &[],
+            &mut message as *mut _ as *mut c_void,
         );
-
-        ctx.destroy_writer_raw(writer_ptr).unwrap();
-        ctx.destroy_reader_raw(reader_ptr).unwrap();
-
-        {
-            let shm_map = ctx.shm_writers.read().unwrap();
-            assert!(
-                !shm_map.contains_key("shm_test_topic"),
-                "SHM writer should be removed after destroy"
-            );
-        }
+        assert!(
+            result.is_err(),
+            "an empty body was accepted for a message with two int64 members"
+        );
     }
 
     /// What the rmw writers put on the wire is labelled with the encoding
@@ -3625,6 +3874,9 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn rmw_endpoints_exchange_classic_cdr_under_its_identifier() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use hdds::dds::TransportMode;
         const DOMAIN: u32 = 77;
         const CYCLONE_U8I64_XCDR1: [u8; 16] = [
@@ -3734,7 +3986,7 @@ mod tests {
                 }
             }
             for (k, &r) in readers.iter().enumerate() {
-                let reader = unsafe { &*r.cast::<DataReader<BytePayload>>() };
+                let reader = unsafe { plain_reader(r.cast()) };
                 while let Ok(Some(sample)) = reader.take() {
                     saw_control[k] |= sample.data == control;
                     saw_xcdr2[k] |= sample.data == xcdr2_only;
@@ -3769,10 +4021,6 @@ mod tests {
             );
         }
     }
-
-    // There is no latency test for the rmw SHM path: the nonce refusal above
-    // disables it, and a wall-clock assertion does not belong in a unit test.
-    // If the path is enabled, measure it in the perf harness.
 }
 
 /// The serialized-message form of ROS 2 (`rmw_serialized_message_t`): CDR body
@@ -3783,9 +4031,8 @@ mod tests {
 #[cfg(test)]
 mod serialized_message_tests {
     use super::*;
-    use hdds::core::types::ROS_HASH_SIZE;
     use hdds::xtypes::builder::{
-        rosidl_runtime_c__message_initialization, rosidl_type_hash_t,
+        rosidl_runtime_c__message_initialization,
         rosidl_typesupport_introspection_c__MessageMembers,
     };
 
@@ -3806,17 +4053,6 @@ mod serialized_message_tests {
     const BODY: [u8; 16] = [
         0x11, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
     ];
-
-    static HASH_ZERO: rosidl_type_hash_t = rosidl_type_hash_t {
-        version: 1,
-        value: [0; ROS_HASH_SIZE],
-    };
-
-    unsafe extern "C" fn get_type_hash(
-        _ts: *const rosidl_message_type_support_t,
-    ) -> *const rosidl_type_hash_t {
-        &HASH_ZERO
-    }
 
     unsafe extern "C" fn u8i64_init(
         _msg: *mut c_void,
@@ -3869,12 +4105,9 @@ mod serialized_message_tests {
             },
         ));
         Box::leak(Box::new(rosidl_message_type_support_t {
-            typesupport_identifier: c"introspection_test".as_ptr(),
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
             data: std::ptr::from_ref(message_members).cast::<c_void>(),
             func: None,
-            get_type_hash_func: Some(get_type_hash),
-            get_type_description_func: None,
-            get_type_description_sources_func: None,
         }))
     }
 
@@ -4030,12 +4263,9 @@ mod serialized_message_tests {
             },
         ));
         Box::leak(Box::new(rosidl_message_type_support_t {
-            typesupport_identifier: c"introspection_test".as_ptr(),
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
             data: std::ptr::from_ref(message_members).cast::<c_void>(),
             func: None,
-            get_type_hash_func: Some(get_type_hash),
-            get_type_description_func: None,
-            get_type_description_sources_func: None,
         }))
     }
 
@@ -4218,6 +4448,9 @@ mod serialized_message_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn serialized_and_typed_paths_meet_through_an_endpoint_pair() {
+        let _domain_lock = crate::TEST_DOMAIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use hdds::dds::TransportMode;
         const DOMAIN: u32 = 213;
         const TOPIC: &str = "rt/rmw_serialized_pair";
@@ -4230,7 +4463,7 @@ mod serialized_message_tests {
         .unwrap();
         let writer = ctx.create_writer_raw(TOPIC).unwrap();
         let reader = ctx.create_reader_raw(TOPIC).unwrap();
-        let reader_ref = unsafe { &*reader.cast::<DataReader<BytePayload>>() };
+        let reader_ref = unsafe { plain_reader(reader.cast()) };
         let ts = u8i64_type_support();
 
         // What rmw_publish_serialized_message sends, what rmw_take receives.
@@ -4299,5 +4532,1105 @@ mod serialized_message_tests {
 
         ctx.destroy_writer_raw(writer).unwrap();
         ctx.destroy_reader_raw(reader).unwrap();
+    }
+}
+
+/// Walker tests for C++ introspection handles. The C++ runtime is replaced by
+/// Rust fakes that implement the same table ABI over Rust-laid-out objects: a
+/// `std::string` stand-in with the libstdc++ three-word layout, and vectors
+/// with the accessor signatures the generator emits (void resize included).
+#[cfg(test)]
+mod cpp_layout_tests {
+    use super::cpp_runtime::{
+        with_test_runtime, HddsRmwCppRuntime, HDDS_RMW_CPP_RUNTIME_ABI_VERSION,
+    };
+    use super::*;
+    use hdds::xtypes::builder::rosidl_runtime_c__message_initialization;
+    use hdds::xtypes::builder::rosidl_typesupport_introspection_c__MessageMembers as Members;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type Member = rosidl_typesupport_introspection_c__MessageMember;
+
+    /// Layout of `std::string` on the targets this crate builds for: pointer, size, capacity.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FakeString {
+        ptr: *mut u8,
+        len: usize,
+        cap: usize,
+    }
+
+    /// Layout of `std::vector<T>`: pointer, size, capacity.
+    #[repr(C)]
+    struct FakeVec<T> {
+        data: *mut T,
+        size: usize,
+        cap: usize,
+    }
+
+    /// Replaces the contents of a fake string with a copy of `len` bytes.
+    unsafe fn fake_string_set(s: *mut FakeString, data: *const u8, len: usize) -> bool {
+        let buf = libc::malloc(len + 1).cast::<u8>();
+        if buf.is_null() {
+            return false;
+        }
+        if len > 0 {
+            ptr::copy_nonoverlapping(data, buf, len);
+        }
+        *buf.add(len) = 0;
+        if !(*s).ptr.is_null() {
+            libc::free((*s).ptr.cast());
+        }
+        (*s).ptr = buf;
+        (*s).len = len;
+        (*s).cap = len;
+        true
+    }
+
+    /// Bytes of a fake string.
+    unsafe fn fake_string_bytes<'a>(s: &FakeString) -> &'a [u8] {
+        if s.ptr.is_null() {
+            &[]
+        } else {
+            slice::from_raw_parts(s.ptr, s.len)
+        }
+    }
+
+    /// Resizes a fake vector to `size`, zero-filling new elements (the generated
+    /// `resize_function` returns void; the runtime wraps it).
+    unsafe fn fake_vec_resize<T>(v: *mut FakeVec<T>, size: usize) {
+        let bytes = size.max(1) * std::mem::size_of::<T>();
+        let data = libc::realloc((*v).data.cast(), bytes).cast::<T>();
+        assert!(!data.is_null());
+        if size > (*v).size {
+            ptr::write_bytes(data.add((*v).size), 0, size - (*v).size);
+        }
+        (*v).data = data;
+        (*v).size = size;
+        (*v).cap = size;
+    }
+
+    // ---- table entries (the table ABI, implemented over the fakes above)
+
+    unsafe extern "C" fn ok_sequence_resize(
+        resize: *const c_void,
+        field: *mut c_void,
+        size: usize,
+    ) -> bool {
+        let f =
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void, usize)>(resize);
+        f(field, size);
+        true
+    }
+
+    unsafe extern "C" fn ok_member_assign(
+        assign: *const c_void,
+        field: *mut c_void,
+        index: usize,
+        value: *const c_void,
+    ) -> bool {
+        let f = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "C" fn(*mut c_void, usize, *const c_void),
+        >(assign);
+        f(field, index, value);
+        true
+    }
+
+    unsafe extern "C" fn ok_member_fetch(
+        fetch: *const c_void,
+        field: *const c_void,
+        index: usize,
+        value: *mut c_void,
+    ) -> bool {
+        let f = std::mem::transmute::<
+            *const c_void,
+            unsafe extern "C" fn(*const c_void, usize, *mut c_void),
+        >(fetch);
+        f(field, index, value);
+        true
+    }
+
+    unsafe extern "C" fn ok_string_read(
+        string: *const c_void,
+        data: *mut *const c_char,
+        len: *mut usize,
+    ) -> bool {
+        let s = &*string.cast::<FakeString>();
+        *data = s.ptr.cast();
+        *len = s.len;
+        true
+    }
+
+    unsafe extern "C" fn ok_string_assign(
+        string: *mut c_void,
+        data: *const c_char,
+        len: usize,
+    ) -> bool {
+        fake_string_set(string.cast(), data.cast(), len)
+    }
+
+    /// Layout of `std::u16string` on the same targets: pointer, size, capacity.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FakeU16String {
+        ptr: *mut u16,
+        len: usize,
+        cap: usize,
+    }
+
+    unsafe extern "C" fn ok_u16string_read(
+        string: *const c_void,
+        data: *mut *const u16,
+        len: *mut usize,
+    ) -> bool {
+        let s = &*string.cast::<FakeU16String>();
+        *data = s.ptr;
+        *len = s.len;
+        true
+    }
+
+    unsafe extern "C" fn ok_u16string_assign(
+        string: *mut c_void,
+        data: *const u16,
+        len: usize,
+    ) -> bool {
+        let s = string.cast::<FakeU16String>();
+        let buf = libc::malloc((len + 1) * 2).cast::<u16>();
+        if buf.is_null() {
+            return false;
+        }
+        if len > 0 {
+            ptr::copy_nonoverlapping(data, buf, len);
+        }
+        *buf.add(len) = 0;
+        if !(*s).ptr.is_null() {
+            libc::free((*s).ptr.cast());
+        }
+        (*s).ptr = buf;
+        (*s).len = len;
+        (*s).cap = len;
+        true
+    }
+
+    unsafe extern "C" fn failing_sequence_resize(
+        _: *const c_void,
+        _: *mut c_void,
+        _: usize,
+    ) -> bool {
+        false
+    }
+
+    unsafe extern "C" fn failing_string_assign(_: *mut c_void, _: *const c_char, _: usize) -> bool {
+        false
+    }
+
+    /// The table every fake-backed test installs.
+    static OK_TABLE: HddsRmwCppRuntime = HddsRmwCppRuntime {
+        abi_version: HDDS_RMW_CPP_RUNTIME_ABI_VERSION,
+        sequence_resize: ok_sequence_resize,
+        member_assign: ok_member_assign,
+        member_fetch: ok_member_fetch,
+        string_read: ok_string_read,
+        string_assign: ok_string_assign,
+        u16string_read: ok_u16string_read,
+        u16string_assign: ok_u16string_assign,
+    };
+
+    /// The same table with the two allocating entries refusing.
+    static FAILING_TABLE: HddsRmwCppRuntime = HddsRmwCppRuntime {
+        abi_version: HDDS_RMW_CPP_RUNTIME_ABI_VERSION,
+        sequence_resize: failing_sequence_resize,
+        member_assign: ok_member_assign,
+        member_fetch: ok_member_fetch,
+        string_read: ok_string_read,
+        string_assign: failing_string_assign,
+        u16string_read: ok_u16string_read,
+        u16string_assign: ok_u16string_assign,
+    };
+
+    // ---- element accessors, as the C++ generator emits them
+
+    unsafe extern "C" fn u32_size(field: *const c_void) -> usize {
+        (*field.cast::<FakeVec<u32>>()).size
+    }
+    unsafe extern "C" fn u32_get_const(field: *const c_void, index: usize) -> *const c_void {
+        (*field.cast::<FakeVec<u32>>()).data.add(index).cast()
+    }
+    unsafe extern "C" fn u32_get(field: *mut c_void, index: usize) -> *mut c_void {
+        (*field.cast::<FakeVec<u32>>()).data.add(index).cast()
+    }
+    unsafe extern "C" fn u32_resize(field: *mut c_void, size: usize) {
+        fake_vec_resize(field.cast::<FakeVec<u32>>(), size);
+    }
+
+    unsafe extern "C" fn bool_size(field: *const c_void) -> usize {
+        (*field.cast::<FakeVec<bool>>()).size
+    }
+    unsafe extern "C" fn bool_fetch(field: *const c_void, index: usize, value: *mut c_void) {
+        *value.cast::<bool>() = *(*field.cast::<FakeVec<bool>>()).data.add(index);
+    }
+    unsafe extern "C" fn bool_assign(field: *mut c_void, index: usize, value: *const c_void) {
+        *(*field.cast::<FakeVec<bool>>()).data.add(index) = *value.cast::<bool>();
+    }
+    unsafe extern "C" fn bool_resize(field: *mut c_void, size: usize) {
+        fake_vec_resize(field.cast::<FakeVec<bool>>(), size);
+    }
+
+    unsafe extern "C" fn str_size(field: *const c_void) -> usize {
+        (*field.cast::<FakeVec<FakeString>>()).size
+    }
+    unsafe extern "C" fn str_get_const(field: *const c_void, index: usize) -> *const c_void {
+        (*field.cast::<FakeVec<FakeString>>())
+            .data
+            .add(index)
+            .cast()
+    }
+    unsafe extern "C" fn str_get(field: *mut c_void, index: usize) -> *mut c_void {
+        (*field.cast::<FakeVec<FakeString>>())
+            .data
+            .add(index)
+            .cast()
+    }
+    unsafe extern "C" fn str_resize(field: *mut c_void, size: usize) {
+        fake_vec_resize(field.cast::<FakeVec<FakeString>>(), size);
+    }
+
+    /// Set when a zero-index element accessor is asked for an empty sequence.
+    static ZERO_INDEX_ON_EMPTY: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn guarded_get_const(field: *const c_void, index: usize) -> *const c_void {
+        let v = &*field.cast::<FakeVec<u32>>();
+        if v.size == 0 && index == 0 {
+            ZERO_INDEX_ON_EMPTY.store(true, Ordering::SeqCst);
+            return ptr::null();
+        }
+        v.data.add(index).cast()
+    }
+
+    // ---- fixtures
+
+    unsafe extern "C" fn no_init(
+        _msg: *mut c_void,
+        _init: rosidl_runtime_c__message_initialization,
+    ) {
+    }
+    unsafe extern "C" fn no_fini(_msg: *mut c_void) {}
+
+    /// A type support handle of `identifier` over a leaked member table.
+    fn type_support(
+        identifier: &'static CStr,
+        name: &'static CStr,
+        members: &'static [Member],
+        size: usize,
+    ) -> *const rosidl_message_type_support_t {
+        let table: &'static Members = Box::leak(Box::new(Members {
+            message_namespace_: c"test".as_ptr(),
+            message_name_: name.as_ptr(),
+            member_count_: u32::try_from(members.len()).unwrap(),
+            size_of_: size,
+            members_: members.as_ptr(),
+            init_function: Some(no_init),
+            fini_function: Some(no_fini),
+        }));
+        Box::leak(Box::new(rosidl_message_type_support_t {
+            typesupport_identifier: identifier.as_ptr(),
+            data: std::ptr::from_ref(table).cast::<c_void>(),
+            func: None,
+        }))
+    }
+
+    fn cpp(
+        name: &'static CStr,
+        members: &'static [Member],
+        size: usize,
+    ) -> *const rosidl_message_type_support_t {
+        type_support(c"rosidl_typesupport_introspection_cpp", name, members, size)
+    }
+
+    fn c_ts(
+        name: &'static CStr,
+        members: &'static [Member],
+        size: usize,
+    ) -> *const rosidl_message_type_support_t {
+        type_support(c"rosidl_typesupport_introspection_c", name, members, size)
+    }
+
+    /// `struct CppText { std::string text; }`
+    #[repr(C)]
+    struct CppText {
+        text: FakeString,
+    }
+
+    /// `struct CText { rosidl_runtime_c__String text; }`
+    #[repr(C)]
+    struct CText {
+        text: rosidl_runtime_c__String,
+    }
+
+    fn cpp_text_ts() -> *const rosidl_message_type_support_t {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_STRING,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        cpp(c"CppText", &MEMBERS, std::mem::size_of::<CppText>())
+    }
+
+    /// Encodes `value` as its CDR bytes through the walker.
+    fn encode(
+        ts: *const rosidl_message_type_support_t,
+        value: *const c_void,
+    ) -> Result<Vec<u8>, ApiError> {
+        serialize_from_ros(ts, value).map(|p| p.data)
+    }
+
+    fn decode(
+        ts: *const rosidl_message_type_support_t,
+        bytes: &[u8],
+        out: *mut c_void,
+    ) -> Result<(), ApiError> {
+        deserialize_into_ros(ts, bytes, out)
+    }
+
+    fn cpp_string(text: &FakeString) -> Vec<u8> {
+        unsafe { fake_string_bytes(text) }.to_vec()
+    }
+
+    // ---- tests
+
+    #[test]
+    fn cpp_string_bytes_equal_c_string_bytes() {
+        const C_MEMBERS: [Member; 1] = [Member {
+            type_id_: ROS_TYPE_STRING,
+            ..Member {
+                name_: c"text".as_ptr(),
+                type_id_: 0,
+                string_upper_bound_: 0,
+                members_: ptr::null(),
+                is_array_: false,
+                array_size_: 0,
+                is_upper_bound_: false,
+                offset_: 0,
+                default_value_: ptr::null(),
+                size_function: None,
+                get_const_function: None,
+                get_function: None,
+                fetch_function: None,
+                assign_function: None,
+                resize_function: None,
+            }
+        }];
+        let mut bytes_text = *b"abc\0";
+        let c_message = CText {
+            text: rosidl_runtime_c__String {
+                data: bytes_text.as_mut_ptr().cast(),
+                size: 3,
+                capacity: 4,
+            },
+        };
+        let mut storage = *b"abc";
+        let cpp_message = CppText {
+            text: FakeString {
+                ptr: storage.as_mut_ptr(),
+                len: 3,
+                cap: 3,
+            },
+        };
+        let c_bytes = encode(
+            c_ts(c"CText", &C_MEMBERS, std::mem::size_of::<CText>()),
+            ptr::from_ref(&c_message).cast(),
+        )
+        .unwrap();
+        let cpp_bytes = with_test_runtime(Some(&OK_TABLE), || {
+            encode(cpp_text_ts(), ptr::from_ref(&cpp_message).cast())
+        })
+        .unwrap();
+        assert_eq!(c_bytes, vec![4, 0, 0, 0, b'a', b'b', b'c', 0]);
+        assert_eq!(cpp_bytes, c_bytes);
+    }
+
+    #[test]
+    fn cpp_string_deserialize_calls_table() {
+        let mut message = CppText {
+            text: FakeString {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+        };
+        let bytes = [4, 0, 0, 0, b'x', b'y', b'z', 0];
+        with_test_runtime(Some(&OK_TABLE), || {
+            decode(cpp_text_ts(), &bytes, ptr::from_mut(&mut message).cast())
+        })
+        .unwrap();
+        assert_eq!(cpp_string(&message.text), b"xyz");
+    }
+
+    #[test]
+    fn cpp_refused_without_table_and_message_untouched() {
+        let mut message = CppText {
+            text: FakeString {
+                ptr: ptr::null_mut(),
+                len: 0xAB,
+                cap: 0xAB,
+            },
+        };
+        let before = (message.text.len, message.text.cap);
+        let bytes = [4, 0, 0, 0, b'x', b'y', b'z', 0];
+        let result = with_test_runtime(None, || {
+            decode(cpp_text_ts(), &bytes, ptr::from_mut(&mut message).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+        assert_eq!((message.text.len, message.text.cap), before);
+        let serialized = with_test_runtime(None, || {
+            encode(cpp_text_ts(), ptr::from_ref(&message).cast())
+        });
+        assert!(matches!(serialized, Err(ApiError::Unsupported)));
+    }
+
+    #[test]
+    fn cpp_outer_identifier_refused() {
+        let outer = type_support(c"rosidl_typesupport_cpp", c"CppText", &[], 0);
+        let message = CppText {
+            text: FakeString {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+        };
+        // The identifier refusal reaches the walker as a rosidl error, which maps
+        // to the serialization error class (the publisher then reports it).
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            encode(outer, ptr::from_ref(&message).cast())
+        });
+        assert!(matches!(result, Err(ApiError::SerializationError)));
+    }
+
+    #[test]
+    fn cpp_unsupported_type_id_refused() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"value".as_ptr(),
+            type_id_: 19,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let ts = cpp(c"Odd", &MEMBERS, 8);
+        let message = [0u8; 8];
+        let result = with_test_runtime(Some(&OK_TABLE), || encode(ts, message.as_ptr().cast()));
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+    }
+
+    #[test]
+    fn cpp_bounds_are_enforced_both_ways() {
+        // string bound
+        const BOUNDED: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_STRING,
+            string_upper_bound_: 2,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let ts = cpp(c"Bounded", &BOUNDED, std::mem::size_of::<CppText>());
+        let mut storage = *b"abc";
+        let message = CppText {
+            text: FakeString {
+                ptr: storage.as_mut_ptr(),
+                len: 3,
+                cap: 3,
+            },
+        };
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            encode(ts, ptr::from_ref(&message).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+
+        // sequence bound, serialize side
+        const SEQ: [Member; 1] = [Member {
+            is_array_: true,
+            array_size_: 2,
+            is_upper_bound_: true,
+            size_function: Some(u32_size),
+            get_const_function: Some(u32_get_const),
+            get_function: Some(u32_get),
+            resize_function: None,
+            ..Member {
+                name_: c"values".as_ptr(),
+                type_id_: ROS_TYPE_UINT32,
+                string_upper_bound_: 0,
+                members_: ptr::null(),
+                is_array_: false,
+                array_size_: 0,
+                is_upper_bound_: false,
+                offset_: 0,
+                default_value_: ptr::null(),
+                size_function: None,
+                get_const_function: None,
+                get_function: None,
+                fetch_function: None,
+                assign_function: None,
+                resize_function: None,
+            }
+        }];
+        let seq_ts = cpp(c"Seq", &SEQ, std::mem::size_of::<FakeVec<u32>>());
+        let mut elements = [1u32, 2, 3];
+        let seq = FakeVec {
+            data: elements.as_mut_ptr(),
+            size: 3,
+            cap: 3,
+        };
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            encode(seq_ts, ptr::from_ref(&seq).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+
+        // sequence bound, deserialize side
+        let mut out = FakeVec::<u32> {
+            data: ptr::null_mut(),
+            size: 0,
+            cap: 0,
+        };
+        let bytes = [3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            decode(seq_ts, &bytes, ptr::from_mut(&mut out).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+    }
+
+    #[test]
+    fn cpp_allocation_failure_is_an_error() {
+        let mut message = CppText {
+            text: FakeString {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+        };
+        let bytes = [4, 0, 0, 0, b'x', b'y', b'z', 0];
+        let result = with_test_runtime(Some(&FAILING_TABLE), || {
+            decode(cpp_text_ts(), &bytes, ptr::from_mut(&mut message).cast())
+        });
+        assert!(matches!(result, Err(ApiError::SerializationError)));
+    }
+
+    #[test]
+    fn cpp_resize_is_called_with_the_void_abi() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"values".as_ptr(),
+            type_id_: ROS_TYPE_UINT32,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: true,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: Some(u32_size),
+            get_const_function: Some(u32_get_const),
+            get_function: Some(u32_get),
+            fetch_function: None,
+            assign_function: Some(assign_not_used),
+            resize_function: None,
+        }];
+        // The resize entry is set below with the void fn; a `None` here would
+        // hide the path under test.
+        let mut members = MEMBERS;
+        members[0].resize_function = Some(unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(*mut c_void, usize),
+                unsafe extern "C" fn(*mut c_void, usize) -> bool,
+            >(u32_resize)
+        });
+        let ts = cpp(
+            c"Values",
+            Box::leak(Box::new(members)),
+            std::mem::size_of::<FakeVec<u32>>(),
+        );
+        let bytes = [3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        let mut out = FakeVec::<u32> {
+            data: ptr::null_mut(),
+            size: 0,
+            cap: 0,
+        };
+        with_test_runtime(Some(&OK_TABLE), || {
+            decode(ts, &bytes, ptr::from_mut(&mut out).cast())
+        })
+        .unwrap();
+        let values = unsafe { slice::from_raw_parts(out.data, out.size) };
+        assert_eq!(values, &[1, 2, 3]);
+    }
+
+    unsafe extern "C" fn assign_not_used(_: *mut c_void, _: usize, _: *const c_void) {}
+
+    #[test]
+    fn cpp_vector_bool_round_trips_through_fetch_and_assign() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"flags".as_ptr(),
+            type_id_: ROS_TYPE_BOOLEAN,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: true,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: Some(bool_size),
+            get_const_function: None,
+            get_function: None,
+            fetch_function: Some(bool_fetch),
+            assign_function: Some(bool_assign),
+            resize_function: None,
+        }];
+        let mut members = MEMBERS;
+        members[0].resize_function = Some(unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(*mut c_void, usize),
+                unsafe extern "C" fn(*mut c_void, usize) -> bool,
+            >(bool_resize)
+        });
+        let ts = cpp(
+            c"Flags",
+            Box::leak(Box::new(members)),
+            std::mem::size_of::<FakeVec<bool>>(),
+        );
+        let mut bits = [true, false, true];
+        let source = FakeVec {
+            data: bits.as_mut_ptr(),
+            size: 3,
+            cap: 3,
+        };
+        let bytes = with_test_runtime(Some(&OK_TABLE), || {
+            encode(ts, ptr::from_ref(&source).cast())
+        })
+        .unwrap();
+        assert_eq!(bytes, vec![3, 0, 0, 0, 1, 0, 1]);
+        let mut out = FakeVec::<bool> {
+            data: ptr::null_mut(),
+            size: 0,
+            cap: 0,
+        };
+        with_test_runtime(Some(&OK_TABLE), || {
+            decode(ts, &bytes, ptr::from_mut(&mut out).cast())
+        })
+        .unwrap();
+        assert_eq!(
+            unsafe { slice::from_raw_parts(out.data, out.size) },
+            &[true, false, true]
+        );
+    }
+
+    #[test]
+    fn cpp_sequence_of_strings_round_trips() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"topics".as_ptr(),
+            type_id_: ROS_TYPE_STRING,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: true,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: Some(str_size),
+            get_const_function: Some(str_get_const),
+            get_function: Some(str_get),
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let mut members = MEMBERS;
+        members[0].resize_function = Some(unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(*mut c_void, usize),
+                unsafe extern "C" fn(*mut c_void, usize) -> bool,
+            >(str_resize)
+        });
+        let ts = cpp(
+            c"Topics",
+            Box::leak(Box::new(members)),
+            std::mem::size_of::<FakeVec<FakeString>>(),
+        );
+        let mut first = *b"ab";
+        let mut second = *b"c";
+        let mut elements = [
+            FakeString {
+                ptr: first.as_mut_ptr(),
+                len: 2,
+                cap: 2,
+            },
+            FakeString {
+                ptr: second.as_mut_ptr(),
+                len: 1,
+                cap: 1,
+            },
+        ];
+        let source = FakeVec {
+            data: elements.as_mut_ptr(),
+            size: 2,
+            cap: 2,
+        };
+        let bytes = with_test_runtime(Some(&OK_TABLE), || {
+            encode(ts, ptr::from_ref(&source).cast())
+        })
+        .unwrap();
+        let mut out = FakeVec::<FakeString> {
+            data: ptr::null_mut(),
+            size: 0,
+            cap: 0,
+        };
+        with_test_runtime(Some(&OK_TABLE), || {
+            decode(ts, &bytes, ptr::from_mut(&mut out).cast())
+        })
+        .unwrap();
+        let back = unsafe { slice::from_raw_parts(out.data, out.size) };
+        assert_eq!(back.len(), 2);
+        assert_eq!(cpp_string(&back[0]), b"ab");
+        assert_eq!(cpp_string(&back[1]), b"c");
+    }
+
+    #[test]
+    fn cpp_empty_sequence_never_asks_for_index_zero() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"values".as_ptr(),
+            type_id_: ROS_TYPE_UINT32,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: true,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: Some(u32_size),
+            get_const_function: Some(guarded_get_const),
+            get_function: Some(u32_get),
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let ts = cpp(c"Empty", &MEMBERS, std::mem::size_of::<FakeVec<u32>>());
+        let empty = FakeVec::<u32> {
+            data: ptr::null_mut(),
+            size: 0,
+            cap: 0,
+        };
+        ZERO_INDEX_ON_EMPTY.store(false, Ordering::SeqCst);
+        let bytes = with_test_runtime(Some(&OK_TABLE), || encode(ts, ptr::from_ref(&empty).cast()))
+            .unwrap();
+        assert_eq!(bytes, vec![0, 0, 0, 0]);
+        assert!(!ZERO_INDEX_ON_EMPTY.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cpp_mixed_flavour_is_refused() {
+        const C_INNER: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_STRING,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let c_inner = c_ts(c"CInner", &C_INNER, std::mem::size_of::<CText>());
+        const OUTER_MEMBERS: [Member; 1] = [Member {
+            name_: c"inner".as_ptr(),
+            type_id_: ROS_TYPE_MESSAGE,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let mut members = OUTER_MEMBERS;
+        members[0].members_ = c_inner;
+        let outer = cpp(
+            c"Outer",
+            Box::leak(Box::new(members)),
+            std::mem::size_of::<CText>(),
+        );
+        let message = CText {
+            text: rosidl_runtime_c__String {
+                data: ptr::null_mut(),
+                size: 0,
+                capacity: 0,
+            },
+        };
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            encode(outer, ptr::from_ref(&message).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+    }
+
+    #[test]
+    fn cpp_nested_message_inherits_the_flavour() {
+        const OUTER_MEMBERS: [Member; 1] = [Member {
+            name_: c"inner".as_ptr(),
+            type_id_: ROS_TYPE_MESSAGE,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let mut members = OUTER_MEMBERS;
+        members[0].members_ = cpp_text_ts();
+        let outer = cpp(
+            c"Outer",
+            Box::leak(Box::new(members)),
+            std::mem::size_of::<CppText>(),
+        );
+        let mut storage = *b"abc";
+        let message = CppText {
+            text: FakeString {
+                ptr: storage.as_mut_ptr(),
+                len: 3,
+                cap: 3,
+            },
+        };
+        let bytes = with_test_runtime(Some(&OK_TABLE), || {
+            encode(outer, ptr::from_ref(&message).cast())
+        })
+        .unwrap();
+        assert_eq!(bytes, vec![4, 0, 0, 0, b'a', b'b', b'c', 0]);
+    }
+
+    #[test]
+    fn cpp_fixed_array_without_accessor_is_refused() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"values".as_ptr(),
+            type_id_: ROS_TYPE_UINT32,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: true,
+            array_size_: 2,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let ts = cpp(c"Array", &MEMBERS, 8);
+        let message = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let result = with_test_runtime(Some(&OK_TABLE), || encode(ts, message.as_ptr().cast()));
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+    }
+
+    /// `struct CppWide { std::u16string text; }`
+    #[repr(C)]
+    struct CppWide {
+        text: FakeU16String,
+    }
+
+    /// `struct CWide { rosidl_runtime_c__U16String text; }`
+    #[repr(C)]
+    struct CWide {
+        text: rosidl_runtime_c__U16String,
+    }
+
+    #[test]
+    fn cpp_wstring_bytes_equal_c_wstring_bytes_at_and_over_the_bound() {
+        const C_MEMBERS: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_WSTRING,
+            string_upper_bound_: 3,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        const CPP_MEMBERS: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_WSTRING,
+            string_upper_bound_: 3,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let c_ts = c_ts(c"CWide", &C_MEMBERS, std::mem::size_of::<CWide>());
+        let cpp_ts = cpp(c"CppWide", &CPP_MEMBERS, std::mem::size_of::<CppWide>());
+
+        // At the bound: three units, the same bytes from both runtimes.
+        let mut c_units: [u16; 3] = [u16::from(b'a'), u16::from(b'b'), u16::from(b'c')];
+        let c_message = CWide {
+            text: rosidl_runtime_c__U16String {
+                data: c_units.as_mut_ptr(),
+                size: 3,
+                capacity: 3,
+            },
+        };
+        let mut cpp_units: [u16; 3] = c_units;
+        let cpp_message = CppWide {
+            text: FakeU16String {
+                ptr: cpp_units.as_mut_ptr(),
+                len: 3,
+                cap: 3,
+            },
+        };
+        let c_bytes = encode(c_ts, ptr::from_ref(&c_message).cast()).unwrap();
+        let cpp_bytes = with_test_runtime(Some(&OK_TABLE), || {
+            encode(cpp_ts, ptr::from_ref(&cpp_message).cast())
+        })
+        .unwrap();
+        assert_eq!(c_bytes, vec![4, 0, 0, 0, b'a', 0, b'b', 0, b'c', 0, 0, 0]);
+        assert_eq!(cpp_bytes, c_bytes);
+
+        // Over the bound: four units, refused by both runtimes with nothing written.
+        let mut over_c: [u16; 4] = [
+            u16::from(b'a'),
+            u16::from(b'b'),
+            u16::from(b'c'),
+            u16::from(b'd'),
+        ];
+        let c_over = CWide {
+            text: rosidl_runtime_c__U16String {
+                data: over_c.as_mut_ptr(),
+                size: 4,
+                capacity: 4,
+            },
+        };
+        let mut over_cpp: [u16; 4] = over_c;
+        let cpp_over = CppWide {
+            text: FakeU16String {
+                ptr: over_cpp.as_mut_ptr(),
+                len: 4,
+                cap: 4,
+            },
+        };
+        assert!(matches!(
+            encode(c_ts, ptr::from_ref(&c_over).cast()),
+            Err(ApiError::Unsupported)
+        ));
+        let refused = with_test_runtime(Some(&OK_TABLE), || {
+            encode(cpp_ts, ptr::from_ref(&cpp_over).cast())
+        });
+        assert!(matches!(refused, Err(ApiError::Unsupported)));
+    }
+
+    #[test]
+    fn cpp_wstring_round_trips_and_refuses_over_the_bound() {
+        const MEMBERS: [Member; 1] = [Member {
+            name_: c"text".as_ptr(),
+            type_id_: ROS_TYPE_WSTRING,
+            string_upper_bound_: 3,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        }];
+        let ts = cpp(c"CppWide", &MEMBERS, std::mem::size_of::<CppWide>());
+        let bytes = [4, 0, 0, 0, b'x', 0, b'y', 0, b'z', 0, 0, 0];
+        let mut out = CppWide {
+            text: FakeU16String {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+        };
+        with_test_runtime(Some(&OK_TABLE), || {
+            decode(ts, &bytes, ptr::from_mut(&mut out).cast())
+        })
+        .unwrap();
+        let units = unsafe { slice::from_raw_parts(out.text.ptr, out.text.len) };
+        assert_eq!(units, &[u16::from(b'x'), u16::from(b'y'), u16::from(b'z')]);
+
+        // Four characters on the wire against a bound of three: refused, nothing assigned.
+        let over = [5, 0, 0, 0, b'w', 0, b'x', 0, b'y', 0, b'z', 0, 0, 0];
+        let mut untouched = CppWide {
+            text: FakeU16String {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+        };
+        let result = with_test_runtime(Some(&OK_TABLE), || {
+            decode(ts, &over, ptr::from_mut(&mut untouched).cast())
+        });
+        assert!(matches!(result, Err(ApiError::Unsupported)));
+        assert!(untouched.text.ptr.is_null());
     }
 }

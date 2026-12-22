@@ -30,7 +30,7 @@ rustc --version
 
 ```bash
 # Clone the repository
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 
 # Build in release mode
@@ -96,7 +96,7 @@ The full list is in the `[features]` table of `crates/hdds/Cargo.toml`.
 
 ```bash
 # Clone hddsgen
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cd hdds_gen
 
 # Build and install (into ~/.cargo/bin)

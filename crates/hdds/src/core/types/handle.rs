@@ -15,7 +15,7 @@ pub const ROS_HASH_SIZE: usize = 32;
 pub struct TypeObjectHandle {
     /// ROS 2 distribution used when resolving introspection metadata.
     pub distro: Distro,
-    /// Fully-qualified ROS 2 name (`package::msg::Type`).
+    /// Fully-qualified name in DDS form (`package::msg::dds_::Type_`), as sent on the wire.
     pub fqn: Arc<str>,
     /// RIHS hash version retrieved from rosidl (1 for Humble/Iron/Jazzy).
     pub ros_hash_version: u8,

@@ -208,7 +208,7 @@ for msg in "${MSGS[@]}"; do
             echo "  [OK] -> $(basename $LOGFILE)"
             # Show diagnostic logs from rmw_hdds
             if [ "$rmw" = "rmw_hdds" ]; then
-                grep -E "PUB-CREATE|SUB-CREATE|hdds_c|binding|Publish fallback|introspection" "$STDERR_LOG" | head -30 || true
+                grep -E "PUB-CREATE|SUB-CREATE|hdds_c|binding|introspection" "$STDERR_LOG" | head -30 || true
             fi
         else
             echo "  [WARN] ECHEC ou timeout pour ${rmw}/${msg}"

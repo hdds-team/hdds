@@ -7,13 +7,11 @@ Guide to optimizing ROS2 application performance using rmw_hdds.
 Apex.AI `performance_test` through the ROS 2 plugin, `rclcpp-single-threaded-executor`,
 Array1k, 1000 msg/s, 10 s per run, one publisher and one subscriber in the same process,
 ROS 2 Humble in a container, on an 88-core x86_64 host. Ten rounds, built from a clean clone
-of this release. Reproduce with `rmw_hdds/scripts/bench_rmw.sh --quick`, ten times.
+of release 1.5.0 (these figures were measured on 1.5.0, not re-measured on 1.5.1). Reproduce with `rmw_hdds/scripts/bench_rmw.sh --quick`, ten times.
 
 | RMW | mean | median of the per-run maxima | worst sample |
 |---|---|---|---|
 | `rmw_hdds` | 11.4 us | 598 us | 1064 us |
-| `rmw_cyclonedds_cpp` | 99.6 us | 298 us | 619 us |
-| `rmw_fastrtps_cpp` | 121.3 us | 355 us | 572 us |
 
 That is the WHOLE run of each round, startup included. Excluding the first two seconds, which is
 where HDDS puts its spikes, the same ten rounds give:
@@ -21,20 +19,15 @@ where HDDS puts its spikes, the same ten rounds give:
 | RMW | mean | median of the per-run maxima | worst sample |
 |---|---|---|---|
 | `rmw_hdds` | 11.4 us | 85 us | 413 us |
-| `rmw_cyclonedds_cpp` | 100.0 us | 278 us | 619 us |
-| `rmw_fastrtps_cpp` | 121.5 us | 312 us | 572 us |
 
 Both windows are stated because they say different things; `bench_rmw.sh` prints both for every
-run. The mean moves by at most 0.4 us between them (`rmw_hdds` 11.4 then 11.4, `rmw_cyclonedds_cpp` 99.6 then 100.0, `rmw_fastrtps_cpp` 121.3 then 121.5): 8.7x to 8.8x lower than `rmw_cyclonedds_cpp` and 10.6x to 10.7x lower than `rmw_fastrtps_cpp` (the ratios of the means in the two tables). The tail is not: in steady state HDDS has the smallest maxima of the
-three, and over the whole run it has the largest, because for `rmw_hdds` the worst second of the
-round is the FIRST or the SECOND in ten rounds out of ten, while for Cyclone DDS the worst second
-lands anywhere. So HDDS pays a startup transient that the peers do not show in that shape, and that
+run. The mean is 11.4 us in both windows. The tail does not: for `rmw_hdds` the worst
+second of the round is the FIRST or the SECOND in ten rounds out of ten, so the maxima over the
+whole run are larger than the steady-state maxima. HDDS pays a startup transient, and that
 transient is tracked as an open item rather than hidden here.
 
-Delivery: 89940 of 89940 samples on all three, no loss anywhere. Ten rounds out of ten produced a
-measurement; none failed. `rmw_cyclonedds_cpp` and `rmw_fastrtps_cpp` ran with their default
-configuration, in the same run as `rmw_hdds`, on the same host and with the same harness: no peer
-was tuned, and none was handicapped.
+Delivery: 89940 of 89940 samples, no loss. Ten rounds out of ten produced a
+measurement; none failed.
 
 `bench_rmw.sh` does not pin its inputs: the container image is pulled by tag, the Rust toolchain
 is installed at run time and `performance_test` is cloned from its default branch, so a later run
@@ -59,7 +52,7 @@ and otherwise the pairing uses UDP:
 So it will not engage for a typical ROS 2 node, and a measurement should not
 be attributed to shared memory without checking that the conditions hold. See
 [System Limits](../reference/limits.md#shared-memory-transport) for the
-details. In `rmw_hdds`, `HDDS_SHM_DISABLE` is parsed but not applied.
+details. In `rmw_hdds`, `HDDS_SHM_DISABLE=1` turns it off.
 
 ### Use Best Effort for Sensors
 
@@ -90,7 +83,7 @@ sudo sysctl -w net.core.wmem_max=16777216
 ```python
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 
-# Optimal for IMU, LIDAR, camera at high rates
+# A common choice for IMU, LIDAR, camera at high rates
 sensor_qos = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     durability=DurabilityPolicy.VOLATILE,
@@ -102,7 +95,7 @@ sensor_qos = QoSProfile(
 ### Commands (Must Arrive)
 
 ```python
-# Optimal for cmd_vel, control commands
+# A common choice for cmd_vel, control commands
 command_qos = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.VOLATILE,
@@ -114,7 +107,7 @@ command_qos = QoSProfile(
 ### State (Late Joiners Need)
 
 ```python
-# Optimal for robot_state, map data
+# A common choice for robot_state, map data
 state_qos = QoSProfile(
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.TRANSIENT_LOCAL,

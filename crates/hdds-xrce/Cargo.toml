@@ -1,6 +1,5 @@
 [package]
 name = "hdds-xrce"
-publish = false
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
@@ -22,7 +21,7 @@ required-features = ["hdds"]
 
 [dependencies]
 log = "0.4"
-hdds = { version = "1.5.0", path = "../hdds", optional = true }
+hdds = { version = "1.5.1", path = "../hdds", optional = true }
 clap = { version = "4", optional = true, features = ["derive"] }
 
 [dev-dependencies]

@@ -11,7 +11,7 @@
 use clap::Parser;
 use hdds::{Participant, TransportMode};
 use hdds_recording::{
-    filter::TopicFilter,
+    filter::{TopicFilter, TypeFilter},
     recorder::{Recorder, RecorderConfig},
     rotation::RotationPolicy,
 };
@@ -31,8 +31,9 @@ struct Args {
     #[arg(short, long, default_value = "0")]
     domain: u32,
 
-    /// Output file path. The recorder always writes the native .hdds format,
-    /// whatever the extension; convert afterwards for MCAP.
+    /// Output file path, written in the native .hdds format. A .mcap path is
+    /// refused: record to .hdds, then convert with the library function
+    /// hdds_recording::convert_hdds_to_mcap (feature `mcap`).
     #[arg(short, long)]
     output: PathBuf,
 
@@ -40,11 +41,12 @@ struct Args {
     #[arg(short, long)]
     topics: Option<String>,
 
-    /// Exclude topics (pattern). Ignored when --topics is also given: the
-    /// selection is an if/else, not a combination.
+    /// Exclude topics (comma-separated patterns). With --topics, removes
+    /// matches from the selection.
     #[arg(long)]
     exclude_topics: Option<String>,
-    /// Type filter (include pattern). Parsed but not applied yet.
+
+    /// Type filter (comma-separated include patterns, supports wildcards)
     #[arg(long)]
     types: Option<String>,
 
@@ -83,26 +85,34 @@ struct RecordingReader {
     qos_hash: u32,
 }
 
-fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+/// Split a comma-separated pattern list, trimming each entry.
+fn split_patterns(raw: &str) -> Vec<String> {
+    raw.split(',').map(|s| s.trim().to_string()).collect()
+}
 
-    // Setup logging
-    let filter = args.log_level.parse().unwrap_or(tracing::Level::INFO);
-    tracing_subscriber::fmt()
-        .with_max_level(filter)
-        .with_target(false)
-        .init();
-
-    // Build recorder config
+/// Build the recorder configuration from the parsed command line.
+fn build_config(args: &Args) -> RecorderConfig {
     let mut config = RecorderConfig::new(&args.output).domain_id(args.domain);
 
-    // Topic filter
-    if let Some(pattern) = &args.topics {
-        let patterns: Vec<String> = pattern.split(',').map(|s| s.trim().to_string()).collect();
-        config = config.topic_filter(TopicFilter::include(patterns));
-    } else if let Some(pattern) = &args.exclude_topics {
-        let patterns: Vec<String> = pattern.split(',').map(|s| s.trim().to_string()).collect();
-        config = config.topic_filter(TopicFilter::exclude(patterns));
+    // --exclude-topics removes from the --topics selection; alone, it excludes.
+    let topic_filter = match (&args.topics, &args.exclude_topics) {
+        (Some(include), exclude) => {
+            let filter = TopicFilter::include(split_patterns(include));
+            Some(match exclude {
+                Some(exclude) => filter.with_exclusions(split_patterns(exclude)),
+                None => filter,
+            })
+        }
+        (None, Some(exclude)) => Some(TopicFilter::exclude(split_patterns(exclude))),
+        (None, None) => None,
+    };
+    if let Some(filter) = topic_filter {
+        config = config.topic_filter(filter);
+    }
+
+    // Type filter
+    if let Some(types) = &args.types {
+        config = config.type_filter(TypeFilter::include(split_patterns(types)));
     }
 
     // Description
@@ -118,6 +128,21 @@ fn main() -> anyhow::Result<()> {
         let policy = RotationPolicy::by_duration(duration).with_max_files(args.max_files);
         config = config.rotation(policy);
     }
+
+    config
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+
+    // Setup logging
+    let filter = args.log_level.parse().unwrap_or(tracing::Level::INFO);
+    tracing_subscriber::fmt()
+        .with_max_level(filter)
+        .with_target(false)
+        .init();
+
+    let config = build_config(&args);
 
     // Create recorder
     let mut recorder = Recorder::new(config);
@@ -297,4 +322,40 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_for(extra: &[&str]) -> RecorderConfig {
+        let argv = ["hdds-record", "--output", "capture.hdds"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        build_config(&Args::try_parse_from(argv).expect("arguments parse"))
+    }
+
+    #[test]
+    fn types_option_reaches_the_type_filter() {
+        let config = config_for(&["--types", "sensor_msgs/*"]);
+        let filter = config
+            .type_filter
+            .expect("--types must set the type filter");
+
+        assert!(filter.matches("sensor_msgs/Imu"));
+        assert!(!filter.matches("std_msgs/String"));
+    }
+
+    #[test]
+    fn topics_and_exclude_topics_both_take_effect() {
+        let config = config_for(&["--topics", "rt/*", "--exclude-topics", "rt/debug"]);
+        let filter = config.topic_filter.expect("a topic filter");
+
+        assert!(filter.matches("rt/sensor"));
+        assert!(!filter.matches("rt/debug"), "an excluded topic was kept");
+        assert!(
+            !filter.matches("other/topic"),
+            "a non-included topic was kept"
+        );
+    }
 }

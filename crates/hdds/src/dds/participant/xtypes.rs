@@ -8,7 +8,7 @@
 
 use super::runtime::Participant;
 use crate::core::types::{Distro, TypeObjectHandle};
-use crate::xtypes::{rosidl_message_type_support_t, RosidlError};
+use crate::xtypes::{rosidl_message_type_support_t, rosidl_type_hash_t, RosidlError};
 #[cfg(feature = "xtypes-structural-assignability")]
 use crate::xtypes::{CompleteTypeObject, EquivalenceHash, TypeIdentifier};
 #[cfg(feature = "xtypes-structural-assignability")]
@@ -18,16 +18,20 @@ use std::sync::Arc;
 impl Participant {
     /// Register a ROS 2 type support with the participant's type cache.
     ///
+    /// `type_hash` is the RIHS hash of the type support, or `None` when the distribution has none.
+    ///
     /// # Safety
-    /// `type_support` must point to a valid `rosidl_message_type_support_t`.
+    /// `type_support` must point to a valid `rosidl_message_type_support_t`, and `type_hash`,
+    /// when present, to a readable hash object.
     pub unsafe fn register_type_from_type_support(
         &self,
         distro: Distro,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
     ) -> std::result::Result<Arc<TypeObjectHandle>, RosidlError> {
-        let handle = self
-            .type_cache
-            .get_or_build_from_type_support(distro, type_support)?;
+        let handle =
+            self.type_cache
+                .get_or_build_from_type_support(distro, type_support, type_hash)?;
 
         Ok(self.cache_registered_type(&handle))
     }
@@ -36,12 +40,14 @@ impl Participant {
     ///
     /// # Safety
     /// `type_support` must point to a valid ROS 2 type support structure and remain alive
-    /// for the duration of the registration call.
+    /// for the duration of the registration call. `type_hash` follows
+    /// [`Self::register_type_from_type_support`].
     pub unsafe fn register_type_from_type_support_default(
         &self,
         type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
     ) -> std::result::Result<Arc<TypeObjectHandle>, RosidlError> {
-        self.register_type_from_type_support(self.distro, type_support)
+        self.register_type_from_type_support(self.distro, type_support, type_hash)
     }
 
     pub(super) fn cache_registered_type(

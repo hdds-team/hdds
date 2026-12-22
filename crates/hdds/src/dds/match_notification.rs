@@ -86,6 +86,9 @@ struct MatchedRemote {
     /// The incarnation of the remote's discovery record the match was made
     /// on (`EndpointInfo::incarnation`).
     incarnation: u64,
+    /// The wire family of the remote endpoint, for a local service entry;
+    /// `None` otherwise.
+    svc_family: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +352,9 @@ struct MatchEntry {
     /// the dedup gate against repeat match fires (see `dispatch_match` /
     /// `notify_entry`).
     matched_remotes: Mutex<HashMap<GUID, MatchedRemote>>,
+    /// Whether this local endpoint is a ROS 2 service endpoint: set by its
+    /// creator at registration, never inferred from its topic name.
+    service: bool,
     /// The record each per-peer proxy the peer hook holds was built for:
     /// remote GUID -> the incarnation of the record (`EndpointInfo::
     /// incarnation`) last told `Matched`. The hook keeps its proxies by GUID
@@ -510,6 +516,24 @@ impl Drop for GatePass<'_> {
     }
 }
 
+/// The wire family of the remotes matched with one local service entry,
+/// readable from any thread for as long as the registry lives.
+#[derive(Clone)]
+pub(crate) struct ServiceFamilies {
+    registry: Weak<MatchNotificationRegistry>,
+    id: u64,
+}
+
+impl ServiceFamilies {
+    /// The wire family remote endpoint `guid` is matched with, `None` when it
+    /// is not matched with this entry.
+    pub(crate) fn family_of(&self, guid: &GUID) -> Option<u8> {
+        self.registry
+            .upgrade()
+            .and_then(|registry| registry.service_family_of(self.id, guid))
+    }
+}
+
 /// Token returned when registering a match callback.
 /// Unregisters from the registry on drop.
 pub(crate) struct MatchToken {
@@ -537,6 +561,39 @@ impl MatchToken {
         self.registry
             .upgrade()
             .map_or_else(Vec::new, |registry| registry.matched_remote_guids(self.id))
+    }
+
+    /// The GUID bound to this entry as its local endpoint (`bind_local_guid`).
+    pub(crate) fn bound_local_guid(&self) -> Option<GUID> {
+        self.registry
+            .upgrade()
+            .and_then(|registry| registry.local_guid_of(self.id))
+    }
+
+    /// The wire families of the remote endpoints this service entry is
+    /// matched with, as a mask (bit 1 OOB, bit 2 IB16). 0 for any other entry
+    /// or when nothing is matched. Computed from the matched set, not counted.
+    pub(crate) fn service_mask(&self) -> u8 {
+        self.registry
+            .upgrade()
+            .map_or(0, |registry| registry.service_mask(self.id))
+    }
+
+    /// The wire family of remote endpoint `guid` matched with this service
+    /// entry; `None` when it is not matched here.
+    pub(crate) fn service_family_of(&self, guid: &GUID) -> Option<u8> {
+        self.registry
+            .upgrade()
+            .and_then(|registry| registry.service_family_of(self.id, guid))
+    }
+
+    /// A handle that reads the families of this entry's matched remotes after
+    /// the token is gone from the caller's hands (it holds no match alive).
+    pub(crate) fn service_families(&self) -> ServiceFamilies {
+        ServiceFamilies {
+            registry: self.registry.clone(),
+            id: self.id,
+        }
     }
 
     /// Name the local endpoint this entry stands for by its GUID, so the
@@ -594,6 +651,9 @@ pub(crate) struct MatchNotificationRegistry {
     /// it.
     local_endpoints: RwLock<HashMap<GUID, u64>>,
     discovery_fsm: Weak<DiscoveryFsm>,
+    /// The router's topic registry, which the service framing is recorded in
+    /// (`set_router_registry`).
+    router_registry: std::sync::OnceLock<Weak<crate::engine::TopicRegistry>>,
     local_guid_prefix: [u8; 12],
     /// The Step 2 mode every verdict of this registry applies: the process
     /// mode (`type_name_match_mode`), read once when the registry is made.
@@ -712,6 +772,7 @@ impl MatchNotificationRegistry {
             entries: RwLock::new(Vec::new()),
             local_endpoints: RwLock::new(HashMap::new()),
             discovery_fsm: Arc::downgrade(fsm),
+            router_registry: std::sync::OnceLock::new(),
             local_guid_prefix,
             type_name_mode: type_name_match_mode(),
             step2_warned: Mutex::new(BTreeSet::new()),
@@ -2149,6 +2210,7 @@ impl MatchNotificationRegistry {
             inconsistent_topic_callback,
             shm_policy,
             shm_selected,
+            false,
         )
     }
 
@@ -2170,6 +2232,7 @@ impl MatchNotificationRegistry {
         inconsistent_topic_callback: Option<InconsistentTopicCallback>,
         shm_policy: ShmPolicy,
         shm_selected: Option<Arc<AtomicBool>>,
+        service: bool,
     ) -> MatchToken {
         let LocalType {
             encoding: xcdr1,
@@ -2191,6 +2254,7 @@ impl MatchNotificationRegistry {
             inconsistent_topic_callback,
             shm_policy,
             matched_remotes: Mutex::new(HashMap::new()),
+            service,
             peer_records: Mutex::new(HashMap::new()),
             incompat_remotes: Mutex::new(HashSet::new()),
             inconsistent_type_remotes: Mutex::new(HashSet::new()),
@@ -2258,6 +2322,7 @@ impl MatchNotificationRegistry {
             Some(reader_lifespan_nanos),
             shm_policy,
             None,
+            false,
         )
     }
 
@@ -2279,6 +2344,7 @@ impl MatchNotificationRegistry {
         reader_lifespan_nanos: Arc<AtomicU64>,
         shm_policy: ShmPolicy,
         liveliness_hook: Option<LivelinessHook>,
+        service: bool,
     ) -> MatchToken {
         self.register_reader_full(
             topic,
@@ -2292,6 +2358,7 @@ impl MatchNotificationRegistry {
             Some(reader_lifespan_nanos),
             shm_policy,
             liveliness_hook,
+            service,
         )
     }
 
@@ -2309,6 +2376,7 @@ impl MatchNotificationRegistry {
         reader_lifespan_nanos: Option<Arc<AtomicU64>>,
         shm_policy: ShmPolicy,
         liveliness_hook: Option<LivelinessHook>,
+        service: bool,
     ) -> MatchToken {
         let LocalType {
             encoding: xcdr1,
@@ -2330,6 +2398,7 @@ impl MatchNotificationRegistry {
             inconsistent_topic_callback: inconsistent_cb,
             shm_policy,
             matched_remotes: Mutex::new(HashMap::new()),
+            service,
             peer_records: Mutex::new(HashMap::new()),
             incompat_remotes: Mutex::new(HashSet::new()),
             inconsistent_type_remotes: Mutex::new(HashSet::new()),
@@ -2437,6 +2506,92 @@ impl MatchNotificationRegistry {
                     .len();
                 u32::try_from(matched).unwrap_or(u32::MAX)
             })
+    }
+
+    /// The local endpoint GUID bound to entry `id`, if any. A reverse scan of
+    /// the bound set: called once per endpoint creation, not per sample.
+    fn local_guid_of(&self, id: u64) -> Option<GUID> {
+        let local = self
+            .local_endpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        local
+            .iter()
+            .find(|(_, bound)| **bound == id)
+            .map(|(guid, _)| *guid)
+    }
+
+    /// The wire families matched with service entry `id`, as a mask. A
+    /// non-service entry has none.
+    fn service_mask(&self, id: u64) -> u8 {
+        let Some(entry) = self.entry(id) else {
+            return 0;
+        };
+        if !entry.service {
+            return 0;
+        }
+        let matched = entry
+            .matched_remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        matched
+            .values()
+            .filter_map(|remote| remote.svc_family)
+            .fold(0, |mask, family| {
+                mask | crate::dds::writer::service_send::family_bit(family)
+            })
+    }
+
+    /// The wire family of remote endpoint `guid` matched with service entry `id`.
+    fn service_family_of(&self, id: u64, guid: &GUID) -> Option<u8> {
+        let entry = self.entry(id)?;
+        if !entry.service {
+            return None;
+        }
+        let matched = entry
+            .matched_remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        matched.get(guid).and_then(|remote| remote.svc_family)
+    }
+
+    /// Give the registry the router's topic registry: the service framing of
+    /// remote writers is recorded there, where the router reads it.
+    pub(crate) fn set_router_registry(&self, registry: Weak<crate::engine::TopicRegistry>) {
+        let _ = self.router_registry.set(registry);
+    }
+
+    /// The service framing of remote endpoint `endpoint` for a local service
+    /// entry: OOB inside this participant, else the family of its vendor. Read
+    /// before the matched set is locked (see `dispatch_match`).
+    fn service_family_of_endpoint(&self, endpoint: &EndpointInfo) -> Option<u8> {
+        crate::dds::service_frame::family_of_remote(
+            self.local_guid_prefix,
+            endpoint.endpoint_guid.prefix,
+            self.remote_vendor_of(&endpoint.participant_guid),
+        )
+    }
+
+    /// Record the service framing of remote writer `writer` for the router: a
+    /// local service reader matched it. Read by the router for every DATA of
+    /// that writer.
+    fn record_service_writer(&self, writer: &EndpointInfo, family: u8) {
+        if let Some(registry) = self.router_registry.get().and_then(Weak::upgrade) {
+            let vendor = self.remote_vendor_of(&writer.participant_guid);
+            registry.register_writer_service_family(
+                writer.endpoint_guid.as_bytes(),
+                Some(family),
+                crate::dds::service_frame::accepts_custom_pid(vendor),
+            );
+        }
+    }
+
+    /// Drop the service framing of remote writer `writer` once no local
+    /// service reader matches it through this pairing.
+    fn forget_service_writer(&self, writer: &EndpointInfo) {
+        if let Some(registry) = self.router_registry.get().and_then(Weak::upgrade) {
+            registry.forget_writer_service_family(&writer.endpoint_guid.as_bytes());
+        }
     }
 
     /// Record that entry `id` stands for the local endpoint `guid`
@@ -2737,6 +2892,15 @@ impl MatchNotificationRegistry {
             // not yet authenticated, or refused on this topic) pairs with
             // nothing, here as on the live path (`DiscoveryFsm::admits_endpoint`).
             if compatible && !local && !fsm.admits_endpoint(remote) {
+                continue;
+            }
+            // A service endpoint pairs only with a vendor whose service framing
+            // this release reads, as on the live path (`evaluate_entries`).
+            if compatible
+                && !local
+                && self.entry(entry_id).is_some_and(|entry| entry.service)
+                && crate::dds::service_frame::family_of_vendor(remote_vendor).is_none()
+            {
                 continue;
             }
             if compatible {
@@ -3110,6 +3274,11 @@ fn resolve_transport(
     entry: &MatchEntry,
     endpoint: &EndpointInfo,
 ) -> Result<TransportSelection, crate::transport::shm::TransportSelectionError> {
+    // A service endpoint stays on UDP: its frames are not carried over shared
+    // memory.
+    if entry.service {
+        return Ok(TransportSelection::Udp);
+    }
     let local_best_effort = entry.qos.reliability == Reliability::BestEffort;
     let remote_best_effort = endpoint.qos.reliability == Reliability::BestEffort;
     // `shm_capability`, not `user_data`: the hint travels in the HDDS
@@ -3333,6 +3502,15 @@ impl MatchNotificationRegistry {
                 verdicts.push((entry.id, EntryVerdict::Skip));
                 continue;
             }
+            // A service endpoint pairs only with a vendor whose service framing
+            // this release reads, or with an endpoint of this participant.
+            if entry.service
+                && endpoint.endpoint_guid.prefix != self.local_guid_prefix
+                && crate::dds::service_frame::family_of_vendor(remote_vendor).is_none()
+            {
+                verdicts.push((entry.id, EntryVerdict::Skip));
+                continue;
+            }
             // DDS matching is strictly cross-kind: writers match readers
             // and vice versa. Same-kind pairs are silently irrelevant.
             let is_match_candidate = matches!(
@@ -3452,6 +3630,16 @@ impl MatchNotificationRegistry {
         let Some(_gate) = entry.open_gate() else {
             return;
         };
+        // The vendor is read before the matched set is locked: the discovery
+        // FSM is read here, never under the matched set (see evaluate_entries).
+        let svc_family = if entry.service {
+            let Some(family) = self.service_family_of_endpoint(endpoint) else {
+                return;
+            };
+            Some(family)
+        } else {
+            None
+        };
         let mut matched = entry
             .matched_remotes
             .lock()
@@ -3492,10 +3680,14 @@ impl MatchNotificationRegistry {
                 transport,
                 generation: self.next_match_generation.fetch_add(1, Ordering::Relaxed),
                 incarnation: endpoint.incarnation,
+                svc_family,
             },
         );
         let current = u32::try_from(matched.len()).unwrap_or(u32::MAX);
         drop(matched);
+        if let (true, LocalKind::Reader, Some(family)) = (entry.service, entry.kind, svc_family) {
+            self.record_service_writer(endpoint, family);
+        }
         if replaces_older {
             // The older record's match ends; its proxy is replaced by this
             // record's below (`tell_peer_matched`).
@@ -3521,24 +3713,7 @@ impl MatchNotificationRegistry {
         // reader did not set one itself. A writer of this participant
         // stamps its own samples (DDS v1.4 Sec.2.2.3.16).
         if entry.kind == LocalKind::Reader && !local {
-            if let Some(ref nanos_cell) = entry.reader_lifespan_nanos {
-                if !endpoint.qos.lifespan.is_infinite() {
-                    let writer_nanos = u64::try_from(endpoint.qos.lifespan.duration.as_nanos())
-                        .unwrap_or(u64::MAX);
-                    let mut cur = nanos_cell.load(Ordering::Relaxed);
-                    while writer_nanos < cur {
-                        match nanos_cell.compare_exchange_weak(
-                            cur,
-                            writer_nanos,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        ) {
-                            Ok(_) => break,
-                            Err(observed) => cur = observed,
-                        }
-                    }
-                }
-            }
+            Self::tighten_reader_lifespan(entry, endpoint);
         }
         if !local {
             Self::tell_peer_matched(entry, endpoint);
@@ -3559,7 +3734,32 @@ impl MatchNotificationRegistry {
         // match to withdraw. Judged again on the type known now, the pairing
         // the verdict refuses is undone here.
         if !self.still_known(endpoint) || !self.types_accepted_now(endpoint, entry) {
-            Self::unmatch_in_gate(endpoint, entry, local);
+            self.unmatch_in_gate(endpoint, entry, local);
+        }
+    }
+
+    /// Lower the reader's effective lifespan to the remote writer's announced
+    /// finite lifespan when that is shorter than the current value.
+    fn tighten_reader_lifespan(entry: &MatchEntry, endpoint: &EndpointInfo) {
+        let Some(ref nanos_cell) = entry.reader_lifespan_nanos else {
+            return;
+        };
+        if endpoint.qos.lifespan.is_infinite() {
+            return;
+        }
+        let writer_nanos =
+            u64::try_from(endpoint.qos.lifespan.duration.as_nanos()).unwrap_or(u64::MAX);
+        let mut cur = nanos_cell.load(Ordering::Relaxed);
+        while writer_nanos < cur {
+            match nanos_cell.compare_exchange_weak(
+                cur,
+                writer_nanos,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
         }
     }
 
@@ -3771,7 +3971,7 @@ impl MatchNotificationRegistry {
         let Some(_gate) = entry.open_gate() else {
             return;
         };
-        Self::unmatch_in_gate(endpoint, entry, self.is_local(endpoint));
+        self.unmatch_in_gate(endpoint, entry, self.is_local(endpoint));
     }
 
     /// `dispatch_unmatch` for a caller already holding the entry's gate.
@@ -3784,7 +3984,7 @@ impl MatchNotificationRegistry {
     ///
     /// `local`: `endpoint` is of this participant, and no proxy was ever
     /// built for it (`dispatch_match`).
-    fn unmatch_in_gate(endpoint: &EndpointInfo, entry: &MatchEntry, local: bool) {
+    fn unmatch_in_gate(&self, endpoint: &EndpointInfo, entry: &MatchEntry, local: bool) {
         let mut matched = entry
             .matched_remotes
             .lock()
@@ -3794,7 +3994,8 @@ impl MatchNotificationRegistry {
                 return;
             }
         }
-        if matched.remove(&endpoint.endpoint_guid).is_none() {
+        let removed = matched.remove(&endpoint.endpoint_guid);
+        if removed.is_none() {
             drop(matched);
             // A remote endpoint paired with this entry at discovery but never
             // surfaced as matched (`pair_at_discovery`): its proxy goes with
@@ -3813,6 +4014,12 @@ impl MatchNotificationRegistry {
         }
         let current = u32::try_from(matched.len()).unwrap_or(u32::MAX);
         drop(matched);
+        if entry.service
+            && entry.kind == LocalKind::Reader
+            && removed.as_ref().is_some_and(|old| old.svc_family.is_some())
+        {
+            self.forget_service_writer(endpoint);
+        }
         let total = entry.total_count.load(Ordering::Relaxed);
         if !local {
             Self::tell_peer_unmatched(entry, endpoint);
@@ -4292,6 +4499,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let remote = vendor_remote_endpoint(rti_participant, EndpointKind::Reader, vec![0x0000]);
@@ -4351,6 +4559,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let remote = vendor_remote_endpoint(rti_participant, EndpointKind::Writer, vec![0x0000]);
@@ -4412,6 +4621,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let remote = vendor_remote_endpoint(rti_participant, EndpointKind::Reader, vec![0x0002]);
@@ -4455,6 +4665,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let remote =
@@ -4500,6 +4711,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         // No participant SPDP registered at all: vendor resolves to None,
@@ -6111,6 +6323,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let mut reliable_reader = remote_endpoint(EndpointKind::Reader);
@@ -6175,6 +6388,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let mut reader = remote_endpoint(EndpointKind::Reader);
@@ -6270,6 +6484,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         assert_eq!(
@@ -6533,6 +6748,7 @@ mod tests {
                         None,
                         ShmPolicy::default(),
                         None,
+                        false,
                     );
                     sink.lock().unwrap_or_else(|e| e.into_inner()).push(other);
                 }
@@ -6542,6 +6758,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let uptime = fsm.uptime();
@@ -6608,6 +6825,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         // Registered after the first one: the dispatch reaches it second.
         let late_fired = Arc::new(AtomicU32::new(0));
@@ -6625,6 +6843,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         let reader = remote_endpoint(EndpointKind::Reader);
         fsm.insert_remote_endpoint_for_test(reader.clone());
@@ -6744,6 +6963,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         assert_eq!(
             token.current_match_count(),
@@ -7098,6 +7318,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         assert!(!fsm.is_participant_confirmed(&remote_prefix), "fixture");
         assert_eq!(token.current_match_count(), 1, "matched at registration");
@@ -7126,6 +7347,7 @@ mod tests {
             None,
             shm_policy,
             None,
+            false,
         );
         (token, seen)
     }
@@ -7281,6 +7503,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         assert_eq!(token.current_match_count(), 0, "fixture: match deferred");
 
@@ -7422,6 +7645,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         assert_eq!(token.current_match_count(), 0, "fixture: match deferred");
 
@@ -7631,6 +7855,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         let volatile = QoS {
             data_representation: vec![0x0002],
@@ -7824,6 +8049,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         // E: its first callback re-enters the registry (the nested unmatch
         // reaches F, then E).
@@ -7847,6 +8073,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
 
         let (dispatched, dispatch_done) = mpsc::channel::<()>();
@@ -7904,6 +8131,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         *own.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
 
@@ -7959,6 +8187,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         *own.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
 
@@ -8194,6 +8423,7 @@ mod tests {
             None,
             ShmPolicy::default(),
             None,
+            false,
         );
         let remover = {
             let reg = Arc::clone(&reg);

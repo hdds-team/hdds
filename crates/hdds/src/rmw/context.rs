@@ -19,6 +19,7 @@ use crate::dds::{
     StatusCondition, TransportMode, DDS,
 };
 use crate::transport::{MulticastMode, TransportOptions};
+use crate::ShmPolicy;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +51,14 @@ const ENV_INITIAL_PEERS: &str = "HDDS_INITIAL_PEERS";
 /// was written and never applied to anything.
 const ENV_MULTICAST: &str = "HDDS_MULTICAST_DISABLE";
 
+/// Environment variable that turns the shared-memory transport off for a ROS 2
+/// node.
+///
+/// The name is the one `crates/rmw-hdds/src/env_config.rs` documents. A
+/// participant built through the builder defaults to `ShmPolicy::Prefer`, so
+/// without this switch a ROS 2 node has no way to keep shared memory off.
+const ENV_SHM_DISABLE: &str = "HDDS_SHM_DISABLE";
+
 /// The comma-separated peer list an rmw participant should seed itself with,
 /// or `None` when neither spelling is set (or both are empty).
 ///
@@ -80,10 +89,9 @@ fn resolve_static_peers(discovery: Option<&str>, initial: Option<&str>) -> Optio
 /// unicast-only deployment the peer list exists for: a container network or a
 /// WAN segment where SPDP multicast does not reach the peers at all. Anything
 /// else, including the variable being unset, keeps the historical default.
-/// `env_config.rs` parses it as `"1" || eq_ignore_ascii_case("true")`; this
-/// accepts those and a few obvious synonyms, and warns rather than guessing on
-/// anything else - silently cutting a node off the network is the worst
-/// possible reading of a typo.
+/// The value is read by [`env_switch`]; an unrecognised one is logged and
+/// ignored rather than guessed at, because silently cutting a node off the
+/// network is the worst possible reading of a typo.
 ///
 /// This is also what makes the static-peer path MEASURABLE: with multicast on,
 /// every peer would have been found anyway and a peer-list gate case would
@@ -92,28 +100,72 @@ fn rmw_multicast_mode_from_env() -> MulticastMode {
     resolve_multicast_mode(std::env::var(ENV_MULTICAST).ok().as_deref())
 }
 
-/// The pure half of [`rmw_multicast_mode_from_env`].
-fn resolve_multicast_mode(raw: Option<&str>) -> MulticastMode {
+/// The truth table for every boolean rmw environment switch.
+///
+/// `1`, `true`, `yes`, `on`, `disable` and `disabled` (trimmed,
+/// case-insensitive) turn the switch on; unset, empty, `0`, `false`, `no` and
+/// `off` leave it off. Any other value is logged with the variable name and
+/// the value, and leaves the switch off.
+pub fn env_switch(name: &str, raw: Option<&str>) -> bool {
     let Some(raw) = raw else {
-        return MulticastMode::Enabled;
+        return false;
     };
     match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" | "disable" | "disabled" => MulticastMode::Disabled,
-        "" | "0" | "false" | "no" | "off" => MulticastMode::Enabled,
+        "1" | "true" | "yes" | "on" | "disable" | "disabled" => true,
+        "" | "0" | "false" | "no" | "off" => false,
         other => {
-            log::warn!(
-                "[rmw] {ENV_MULTICAST}='{other}' is not a boolean; keeping multicast enabled"
-            );
-            MulticastMode::Enabled
+            log::warn!("[rmw] {name}='{other}' is not a boolean; ignored");
+            false
         }
     }
+}
+
+/// The pure half of [`rmw_multicast_mode_from_env`].
+fn resolve_multicast_mode(raw: Option<&str>) -> MulticastMode {
+    if env_switch(ENV_MULTICAST, raw) {
+        MulticastMode::Disabled
+    } else {
+        MulticastMode::Enabled
+    }
+}
+
+/// The pure half of [`rmw_shm_disabled_from_env`], shaped like
+/// [`resolve_multicast_mode`] so the truth table can be tested without a
+/// `set_var`.
+fn resolve_shm_disabled(raw: Option<&str>) -> bool {
+    env_switch(ENV_SHM_DISABLE, raw)
+}
+
+/// Whether `HDDS_SHM_DISABLE` asks for the shared-memory transport to be off.
+fn rmw_shm_disabled_from_env() -> bool {
+    resolve_shm_disabled(std::env::var(ENV_SHM_DISABLE).ok().as_deref())
+}
+
+/// Apply the shared-memory switch to an rmw participant builder.
+fn apply_shm_disable(builder: ParticipantBuilder, disabled: bool) -> ParticipantBuilder {
+    if !disabled {
+        return builder;
+    }
+    log::info!("[rmw] {ENV_SHM_DISABLE}: shared-memory transport disabled");
+    builder.shm_policy(ShmPolicy::Disable)
+}
+
+/// The participant builder for the intra-process transport.
+///
+/// The builder defaults to UDP multicast, so the transport has to be named
+/// here: without it an "intra" selection still opens sockets.
+fn intra_process_builder(name: &str, domain_id: u32) -> ParticipantBuilder {
+    Participant::builder(name)
+        .domain_id(domain_id)
+        .with_transport(TransportMode::IntraProcess)
 }
 
 /// Apply the discovery environment to an rmw participant builder.
 ///
 /// It is the only way to run ROS 2 nodes on a network where SPDP multicast
 /// does not reach the peers, so an inert variable is the difference between
-/// "works" and "silently discovers nobody". Cold path: read once per
+/// "works" and "silently discovers nobody". It also applies the shared-memory
+/// switch, `HDDS_SHM_DISABLE`, read at the same point. Cold path: read once per
 /// participant, at creation.
 fn with_rmw_discovery_env(builder: ParticipantBuilder) -> ParticipantBuilder {
     let mut builder = builder;
@@ -135,7 +187,7 @@ fn with_rmw_discovery_env(builder: ParticipantBuilder) -> ParticipantBuilder {
         log::info!("[rmw] static SPDP peers from the environment: {count} entry(ies)");
     }
 
-    builder
+    apply_shm_disable(builder, rmw_shm_disabled_from_env())
 }
 
 impl RmwContext {
@@ -196,7 +248,7 @@ impl RmwContext {
                     "[rmw] HDDS_TRANSPORT={}: using intra-process only",
                     transport_mode
                 );
-                Self::from_builder(Participant::builder(name).domain_id(domain_id))
+                Self::from_builder(intra_process_builder(name, domain_id))
             }
             TransportSelection::Udp => {
                 log::info!(
@@ -226,7 +278,7 @@ impl RmwContext {
                             name,
                             err
                         );
-                        Self::from_builder(Participant::builder(name).domain_id(domain_id))
+                        Self::from_builder(intra_process_builder(name, domain_id))
                     }
                 }
             }

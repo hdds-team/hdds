@@ -47,6 +47,26 @@ fn serve_asset(path: &str) -> Response {
 
 #[tokio::main]
 async fn main() {
+    if let Some(flag) = std::env::args().nth(1) {
+        match flag.as_str() {
+            "--version" | "-V" => {
+                println!("hdds-debugger {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!("hdds-debugger {}", env!("CARGO_PKG_VERSION"));
+                println!();
+                println!("USAGE:");
+                println!("    hdds-debugger");
+                println!();
+                println!("Serves the debugger web UI and reads the Admin API of a");
+                println!("running participant. Configured by environment:");
+                println!("    HDDS_ADMIN_ADDR    Admin API to read (default 127.0.0.1:4243)");
+                return;
+            }
+            _ => {}
+        }
+    }
     if let Err(e) = try_main().await {
         eprintln!("Error: {e}");
         std::process::exit(1);

@@ -24,7 +24,7 @@ source ~/.cargo/env
 ## Clone and Build
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds.git
+git clone https://github.com/hdds-team/hdds.git
 cd hdds
 
 # Core library and the C library
@@ -53,7 +53,7 @@ Optional features (for example `security`) are listed on the
 Install the IDL code generator (separate repository):
 
 ```bash
-git clone https://git.hdds.io/hdds/hdds_gen.git
+git clone https://github.com/hdds-team/hdds_gen.git
 cargo install --path hdds_gen
 
 # Verify (2.0 or later for HDDS 1.5)

@@ -48,7 +48,7 @@ struct Command {
 ```
 
 `hddsgen` comes from the separate `hdds_gen` repository (build it from
-source: `git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen`).
+source: `git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen`).
 
 ```bash
 hddsgen gen rust Command.idl -o src/command.rs

@@ -87,7 +87,7 @@ fastddsgen HelloWorld.idl
 ```
 
 Generate for HDDS (`hddsgen` 2.0 comes from the separate `hdds_gen` repository;
-build it with `git clone https://git.hdds.io/hdds/hdds_gen.git && cargo install --path hdds_gen`):
+build it with `git clone https://github.com/hdds-team/hdds_gen.git && cargo install --path hdds_gen`):
 ```bash
 hddsgen gen rust HelloWorld.idl -o src/hello_world.rs
 ```

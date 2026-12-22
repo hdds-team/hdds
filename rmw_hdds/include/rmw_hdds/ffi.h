@@ -51,6 +51,12 @@ rmw_hdds_error_t rmw_hdds_context_set_guard(
     struct rmw_hdds_context_t* context,
     bool active);
 
+/* Clears the graph guard trigger and returns the value it held, in one atomic
+ * exchange. */
+rmw_hdds_error_t rmw_hdds_context_take_graph_guard(
+    struct rmw_hdds_context_t* context,
+    bool* out_raised);
+
 rmw_hdds_error_t rmw_hdds_context_graph_guard_condition(
     struct rmw_hdds_context_t* context,
     const struct HddsGuardCondition** out_guard);
@@ -95,31 +101,6 @@ rmw_hdds_error_t rmw_hdds_context_detach_condition(
     struct rmw_hdds_context_t* context,
     uint64_t key);
 
-bool rmw_hdds_context_shm_has_data(
-    struct rmw_hdds_context_t* context,
-    const char* topic);
-
-/* RMW_HDDS_ERROR_OUT_OF_MEMORY: the next SHM message is longer than max_len;
- * *len_out is its length and the message is still in the ring (retry with a
- * buffer of that length). RMW_HDDS_ERROR_OK with *len_out > 0 is a message;
- * a NOT_FOUND status means no SHM message. */
-/* Consumes the next SHM message of `topic` longer than `max_len` without
- * copying it, for a caller whose buffer cannot hold it: the message is out of
- * contract and must not stay at the head of the ring. OK with *len_out = its
- * length when one was consumed; NOT_FOUND when none is longer than max_len. */
-rmw_hdds_error_t rmw_hdds_context_shm_skip_oversize(
-    struct rmw_hdds_context_t* context,
-    const char* topic,
-    size_t max_len,
-    size_t* len_out);
-
-rmw_hdds_error_t rmw_hdds_context_shm_try_take(
-    struct rmw_hdds_context_t* context,
-    const char* topic,
-    void* data_out,
-    size_t max_len,
-    size_t* len_out);
-
 rmw_hdds_error_t rmw_hdds_context_create_reader(
     struct rmw_hdds_context_t* context,
     const char* topic_name,
@@ -154,6 +135,19 @@ rmw_hdds_error_t rmw_hdds_context_create_writer_with_qos(
     const char* topic_name,
     const struct HddsQoS* qos,
     struct HddsDataWriter** out_writer);
+
+/* Service request and reply endpoints: their samples are service frames. */
+rmw_hdds_error_t rmw_hdds_context_create_service_writer_with_qos(
+    struct rmw_hdds_context_t* context,
+    const char* topic_name,
+    const struct HddsQoS* qos,
+    struct HddsDataWriter** out_writer);
+
+rmw_hdds_error_t rmw_hdds_context_create_service_reader_with_qos(
+    struct rmw_hdds_context_t* context,
+    const char* topic_name,
+    const struct HddsQoS* qos,
+    struct HddsDataReader** out_reader);
 
 rmw_hdds_error_t rmw_hdds_context_destroy_writer(
     struct rmw_hdds_context_t* context,
@@ -206,6 +200,12 @@ rmw_hdds_error_t rmw_hdds_context_bind_topic_type(
     const char* topic_name,
     const rosidl_message_type_support_t* type_support);
 
+rmw_hdds_error_t rmw_hdds_context_bind_topic_type_with_hash(
+    struct rmw_hdds_context_t* context,
+    const char* topic_name,
+    const rosidl_message_type_support_t* type_support,
+    const HddsRosTypeHash* type_hash);
+
 rmw_hdds_error_t rmw_hdds_context_register_node(
     struct rmw_hdds_context_t* context,
     const char* node_name,
@@ -226,6 +226,16 @@ rmw_hdds_error_t rmw_hdds_context_register_publisher_endpoint(
     const uint8_t* endpoint_gid,
     const rmw_hdds_qos_profile_t* qos_profile);
 
+rmw_hdds_error_t rmw_hdds_context_register_publisher_endpoint_with_hash(
+    struct rmw_hdds_context_t* context,
+    const char* node_name,
+    const char* node_namespace,
+    const char* topic_name,
+    const rosidl_message_type_support_t* type_support,
+    const HddsRosTypeHash* type_hash,
+    const uint8_t* endpoint_gid,
+    const rmw_hdds_qos_profile_t* qos_profile);
+
 rmw_hdds_error_t rmw_hdds_context_unregister_publisher_endpoint(
     struct rmw_hdds_context_t* context,
     const char* node_name,
@@ -239,6 +249,16 @@ rmw_hdds_error_t rmw_hdds_context_register_subscription_endpoint(
     const char* node_namespace,
     const char* topic_name,
     const rosidl_message_type_support_t* type_support,
+    const uint8_t* endpoint_gid,
+    const rmw_hdds_qos_profile_t* qos_profile);
+
+rmw_hdds_error_t rmw_hdds_context_register_subscription_endpoint_with_hash(
+    struct rmw_hdds_context_t* context,
+    const char* node_name,
+    const char* node_namespace,
+    const char* topic_name,
+    const rosidl_message_type_support_t* type_support,
+    const HddsRosTypeHash* type_hash,
     const uint8_t* endpoint_gid,
     const rmw_hdds_qos_profile_t* qos_profile);
 
@@ -287,52 +307,6 @@ rmw_hdds_error_t rmw_hdds_context_publish(
     const rosidl_message_type_support_t* type_support,
     const void* ros_message);
 
-rmw_hdds_error_t rmw_hdds_context_publish_with_codec(
-    struct rmw_hdds_context_t* context,
-    struct HddsDataWriter* writer,
-    uint8_t codec_kind,
-    const void* ros_message);
-
-// C++ bridge for fast codec of rcl_interfaces::msg::ParameterEvent
-rmw_hdds_error_t rmw_hdds_publish_parameter_event_fast(
-    struct rmw_hdds_context_t* context,
-    struct HddsDataWriter* writer,
-    const void* ros_message);
-
-rmw_hdds_error_t rmw_hdds_publish_string_fast(
-    struct rmw_hdds_context_t* context,
-    struct HddsDataWriter* writer,
-    const void* ros_message);
-
-// Fast codec for rosgraph_msgs::msg::Log (C++ bridge)
-rmw_hdds_error_t rmw_hdds_publish_log_fast(
-    struct rmw_hdds_context_t* context,
-    struct HddsDataWriter* writer,
-    const void* ros_message);
-
-rmw_hdds_error_t rmw_hdds_deserialize_with_codec(
-    uint8_t codec_kind,
-    const uint8_t* data,
-    size_t data_len,
-    void* ros_message);
-
-// Fast decode into std::string for std_msgs/String (C++).
-rmw_hdds_error_t rmw_hdds_deserialize_string_fast(
-    const uint8_t* data,
-    size_t data_len,
-    void* ros_message);
-
-// Fast decode into rcl_interfaces::msg::ParameterEvent (C++).
-rmw_hdds_error_t rmw_hdds_deserialize_parameter_event_fast(
-    const uint8_t* data,
-    size_t data_len,
-    void* ros_message);
-
-rmw_hdds_error_t rmw_hdds_deserialize_log_fast(
-    const uint8_t* data,
-    size_t data_len,
-    void* ros_message);
-
 // ============================================
 // Dynamic type support for generic subscriptions
 // ============================================
@@ -364,6 +338,15 @@ rmw_hdds_error_t rmw_hdds_waitset_detach_reader(
     struct rmw_hdds_waitset_t* waitset,
     struct HddsDataReader* reader);
 
+rmw_hdds_error_t rmw_hdds_waitset_attach_guard_condition(
+    struct rmw_hdds_waitset_t* waitset,
+    const struct HddsGuardCondition* guard,
+    uint64_t* out_key);
+
+rmw_hdds_error_t rmw_hdds_waitset_detach_condition(
+    struct rmw_hdds_waitset_t* waitset,
+    uint64_t key);
+
 rmw_hdds_error_t rmw_hdds_waitset_wait(
     struct rmw_hdds_waitset_t* waitset,
     int64_t timeout_ns,
@@ -371,6 +354,22 @@ rmw_hdds_error_t rmw_hdds_waitset_wait(
     size_t max_readers,
     size_t* out_len,
     bool* out_guard_triggered);
+
+/* Like rmw_hdds_waitset_wait, and also reports which attached guards fired, in
+ * out_guard_keys (room for max_guard_keys). The context graph guard is a guard
+ * like any other: a wait set watches and reports it, here and through
+ * out_guard_triggered, only when it was attached to it. A guard that fired
+ * beyond the room is not reported and keeps its trigger. */
+rmw_hdds_error_t rmw_hdds_waitset_wait_guards(
+    struct rmw_hdds_waitset_t* waitset,
+    int64_t timeout_ns,
+    struct HddsDataReader** out_readers,
+    size_t max_readers,
+    size_t* out_len,
+    bool* out_guard_triggered,
+    uint64_t* out_guard_keys,
+    size_t max_guard_keys,
+    size_t* out_guard_len);
 
 rmw_hdds_error_t rmw_hdds_waitset_wait_indices(
     struct rmw_hdds_waitset_t* waitset,
@@ -393,22 +392,6 @@ rmw_hdds_error_t rmw_hdds_wait(
     size_t max_indices,
     size_t* out_len,
     bool* out_guard_triggered);
-
-// Fallback queue helpers for smoke: enqueue/dequeue std_msgs/String payloads when
-// transport backpressure prevents immediate delivery. Implemented in C++ bridge.
-// Topic name should be the ROS topic (e.g., "/chatter").
-rmw_hdds_error_t rmw_hdds_fallback_enqueue_string_fast(
-    const char* topic_name,
-    const void* ros_message);
-
-rmw_hdds_error_t rmw_hdds_fallback_try_dequeue_string_fast(
-    const char* topic_name,
-    void* ros_message_out,
-    bool* out_taken);
-
-rmw_hdds_error_t rmw_hdds_fallback_has_string_fast(
-    const char* topic_name,
-    bool* out_has);
 
 #ifdef __cplusplus
 }

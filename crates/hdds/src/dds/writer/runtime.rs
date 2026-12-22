@@ -52,6 +52,24 @@ struct PendingGsn<'a>(Option<&'a AtomicU64>);
 /// GSN. Released before the co-located readers are pushed to: their
 /// listeners run on this thread, and one that writes again through the same
 /// writer takes a change of its own (one in flight per producer).
+/// A local entry not yet pushed to the co-located readers: its slab is given
+/// back when the write returns before the push, unless `take` hands it over.
+struct PendingLocalEntry(Option<(rt::IndexEntry, rt::SlabHandle)>);
+
+impl PendingLocalEntry {
+    fn take(&mut self) -> Option<(rt::IndexEntry, rt::SlabHandle)> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingLocalEntry {
+    fn drop(&mut self) {
+        if let Some((_, handle)) = self.0.take() {
+            rt::get_slab_pool_ref().release(handle);
+        }
+    }
+}
+
 struct ChangeGuards<'a, M: LocalWriteMode> {
     _in_flight: Option<crate::reliability::InFlight<'a>>,
     _pending_gsn: PendingGsn<'a>,
@@ -881,6 +899,8 @@ pub struct DataWriter<T: DDS> {
     pub(super) qos: QoS,
     /// RTPS endpoint context used to align DATA packets with SEDP announcements.
     pub(super) rtps_endpoint: Option<crate::protocol::builder::RtpsEndpointContext>,
+    /// Whether this writer is a ROS 2 service endpoint (`service_endpoint()`).
+    pub(super) service: bool,
     pub(super) merger: Arc<rt::TopicMerger>,
     pub(super) transport: Option<Arc<UdpTransport>>,
     /// Monotonic writer-scoped SequenceNumber_t counter (RTPS v2.5
@@ -1249,6 +1269,10 @@ fn build_ecs_close_replay_packet(
         &[],
     )
 }
+
+/// The wire family a remote reader was matched with on a service writer, by
+/// its GUID; `None` for a reader that was not matched.
+pub(super) type RecordedFamily = Arc<dyn Fn(&[u8; 16]) -> Option<u8> + Send + Sync>;
 
 pub(super) struct WriterReplayState {
     topic: String,
@@ -1681,6 +1705,7 @@ impl WriterReplayState {
                         ctx,
                         &self.topic,
                         &change,
+                        false,
                         source_ts,
                         base_form,
                     )
@@ -1872,6 +1897,34 @@ impl<T: DDS> DataWriter<T> {
     pub(crate) fn endpoint_guid_for_test(&self) -> Option<crate::core::discovery::GUID> {
         self.rtps_endpoint.map(|context| {
             crate::core::discovery::GUID::new(context.guid_prefix, context.writer_entity_id)
+        })
+    }
+
+    /// The matched-family mask of a service writer (bit 1 OOB, bit 2 IB16),
+    /// computed from its matched readers; `None` on a writer that is not a
+    /// service endpoint.
+    #[doc(hidden)]
+    pub fn service_family_mask(&self) -> Option<u8> {
+        self.service.then(|| self.service_mask_now())
+    }
+
+    /// The mask of the wire families of the readers this service writer is
+    /// matched with right now; 0 without a match.
+    fn service_mask_now(&self) -> u8 {
+        self._match_token
+            .as_ref()
+            .map_or(0, |token| token.service_mask())
+    }
+
+    /// The 16-byte GUID of this writer's endpoint (prefix, then entity id);
+    /// `None` without a participant.
+    #[doc(hidden)]
+    pub fn endpoint_guid_bytes(&self) -> Option<[u8; 16]> {
+        self.rtps_endpoint.map(|context| {
+            let mut guid = [0u8; 16];
+            guid[..12].copy_from_slice(&context.guid_prefix);
+            guid[12..].copy_from_slice(&context.writer_entity_id);
+            guid
         })
     }
 
@@ -2659,22 +2712,143 @@ impl<T: DDS> DataWriter<T> {
         msg: &T,
         key_hash_opt: Option<[u8; 16]>,
     ) -> Result<()> {
+        if self.service {
+            return Err(Error::InvalidState(
+                "a service endpoint takes write_service, not write".into(),
+            ));
+        }
         if self.serialized_keys && key_hash_opt.is_none() {
             return Err(Error::InvalidState(
                 "serialized keyed writer requires instance metadata".into(),
             ));
         }
         if self.merger.has_local_delivery_control() {
-            self.write_in_mode::<ControlledWrite>(msg, key_hash_opt)
+            self.write_in_mode::<ControlledWrite>(msg, key_hash_opt, None)
         } else {
-            self.write_in_mode::<PlainWrite>(msg, key_hash_opt)
+            self.write_in_mode::<PlainWrite>(msg, key_hash_opt, None)
         }
+    }
+
+    /// Write one ROS 2 service sample (request or reply) on a service endpoint.
+    /// `msg` is the CDR body, without its encapsulation; `identity` picks the
+    /// wire family and the identity it carries (`service_frame`). Returns the
+    /// DATA sequence number the sample was written with.
+    ///
+    /// `expected_families` (bit 1 = OOB, bit 2 = IB16): 0 means no check, as for
+    /// a reply. Otherwise the write fails when the matched readers span more
+    /// than one family, or hold a family the caller did not expect. The mask is
+    /// read here; the send itself reaches only the readers of the frame's
+    /// family (`send_packet_to_endpoints_classed`), so no lock spans the write.
+    #[doc(hidden)]
+    pub fn write_service(
+        &self,
+        msg: &T,
+        identity: crate::dds::service_frame::ServiceIdentity,
+        expected_families: u8,
+    ) -> Result<u64> {
+        self.refuse_service_write()?;
+        // The receiver accepts a related sequence number only in 1..2^62
+        // (`service_frame::sn_in_range`): refuse any other before emission.
+        if let crate::dds::service_frame::ServiceIdentity::Reply { related_sn, .. } = identity {
+            if !crate::dds::service_frame::sn_in_range(related_sn) {
+                return Err(Error::InvalidState(
+                    "reply related sequence number outside 1..2^62".into(),
+                ));
+            }
+        }
+        if expected_families != 0 {
+            let mask = self.service_mask_now();
+            if mask.count_ones() > 1 {
+                return Err(Error::InvalidState(
+                    "service has servers of more than one wire family".into(),
+                ));
+            }
+            if (mask & !expected_families) != 0 {
+                return Err(Error::InvalidState(
+                    "service matched families changed under the caller".into(),
+                ));
+            }
+        }
+        self.write_service_frame(msg, identity)
+    }
+
+    /// Writes a request in the family the matched servers take, read once at
+    /// entry. A later match change is routed per reader: a reader of the other
+    /// family gets a GAP.
+    #[doc(hidden)]
+    pub fn write_service_request(
+        &self,
+        msg: &T,
+        reply_reader: [u8; 16],
+        ib16_prefix: [u8; 16],
+    ) -> Result<(u64, u8)> {
+        self.refuse_service_write()?;
+        let mask = self.service_mask_now();
+        if mask.count_ones() > 1 {
+            return Err(Error::InvalidState(
+                "service has servers of more than one wire family".into(),
+            ));
+        }
+        let (identity, family) = if mask == super::service_send::MASK_IB16 {
+            (
+                crate::dds::service_frame::ServiceIdentity::Ib16 {
+                    prefix: ib16_prefix,
+                },
+                crate::dds::service_frame::FAMILY_IB16,
+            )
+        } else {
+            (
+                crate::dds::service_frame::ServiceIdentity::Request { reply_reader },
+                crate::dds::service_frame::FAMILY_OOB_REQUEST,
+            )
+        };
+        let sn = self.write_service_frame(msg, identity)?;
+        Ok((sn, family))
+    }
+
+    /// Refuses a service write on a writer that cannot carry one.
+    fn refuse_service_write(&self) -> Result<()> {
+        if !self.service {
+            return Err(Error::InvalidState(
+                "write_service on a writer that is not a service endpoint".into(),
+            ));
+        }
+        // Service frames are not protected yet: a secured writer refuses them
+        // (not a silent cleartext leg).
+        #[cfg(feature = "security")]
+        if self
+            .security
+            .as_ref()
+            .and_then(|s| s.cryptographic())
+            .is_some()
+        {
+            return Err(Error::InvalidState(
+                "ROS 2 service samples are not supported on a DDS-Security protected writer".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Emits one service frame of `identity` and returns its sequence number.
+    fn write_service_frame(
+        &self,
+        msg: &T,
+        identity: crate::dds::service_frame::ServiceIdentity,
+    ) -> Result<u64> {
+        let mut sn = 0u64;
+        if self.merger.has_local_delivery_control() {
+            self.write_in_mode::<ControlledWrite>(msg, None, Some((identity, &mut sn)))?;
+        } else {
+            self.write_in_mode::<PlainWrite>(msg, None, Some((identity, &mut sn)))?;
+        }
+        Ok(sn)
     }
 
     fn write_in_mode<M: LocalWriteMode>(
         &self,
         msg: &T,
         key_hash_opt: Option<[u8; 16]>,
+        service: Option<(crate::dds::service_frame::ServiceIdentity, &mut u64)>,
     ) -> Result<()> {
         // A MANUAL_BY_PARTICIPANT or MANUAL_BY_TOPIC writer's write()
         // asserts its liveliness (DDS v1.4 Sec.2.2.3.11); `None` for
@@ -2845,7 +3019,9 @@ impl<T: DDS> DataWriter<T> {
         // refuses would make the SAME write() succeed or fail depending on
         // whether a remote peer happens to exist yet.
         let has_remote_peers = self.has_remote_peers();
-        if has_local_readers && !has_remote_peers {
+        // A service sample is a frame built after the single encode (the
+        // staged path below): the direct encode of this leg has no frame.
+        if has_local_readers && !has_remote_peers && !self.service {
             #[cfg(feature = "security")]
             if let Err(e) = self.refuse_unkeyed_local_delivery("intra-process") {
                 // Nothing was published: give the sequence number back so it
@@ -2903,8 +3079,24 @@ impl<T: DDS> DataWriter<T> {
                     return Err(e);
                 }
             };
-        let serialized_len = encoded.bytes().len();
-        let tmp_buf = encoded.bytes();
+        // A service sample goes out, and is journaled, as its frame (see
+        // `service_frame`): the identity the caller gave, the SN this write
+        // takes, and the body. The SN is recorded for `write_service`.
+        // The wire family of this sample, when it is a service sample: the send
+        // reaches only the readers of that family.
+        let frame_family = service
+            .as_ref()
+            .map(|(identity, _)| crate::dds::service_frame::family_of_identity(identity));
+        let service_frame_bytes: Vec<u8>;
+        let (serialized_len, tmp_buf): (usize, &[u8]) = match service {
+            Some((identity, sn_out)) => {
+                *sn_out = seq;
+                service_frame_bytes =
+                    crate::dds::service_frame::build_frame(identity, seq, encoded.bytes());
+                (service_frame_bytes.len(), service_frame_bytes.as_slice())
+            }
+            None => (encoded.bytes().len(), encoded.bytes()),
+        };
 
         log::debug!(
             "[writer] write() seq={} reader_count={} has_local_readers={}",
@@ -2967,10 +3159,18 @@ impl<T: DDS> DataWriter<T> {
                 true
             }
         };
+        // A local service reader takes OOB frames only, so an IB16 sample goes to
+        // the plain local readers as its body alone.
+        let ib16_frame = frame_family == Some(crate::dds::service_frame::FAMILY_IB16);
+        let local_bytes: &[u8] = if ib16_frame {
+            encoded.bytes()
+        } else {
+            &tmp_buf[..serialized_len]
+        };
         let intra_process = if has_local_readers {
             match Self::prepare_intra_process_entry(
-                &tmp_buf[..serialized_len],
-                serialized_len,
+                local_bytes,
+                local_bytes.len(),
                 seq,
                 unix_nanos_from_rtps_timestamp(source_ts),
                 reception_ts,
@@ -2994,6 +3194,54 @@ impl<T: DDS> DataWriter<T> {
         } else {
             None
         };
+        // A service sample's local entry is its frame. A plain local reader of
+        // the same topic takes the body instead: a second entry, carrying the
+        // body, is admitted and delivered beside the frame (the merger gates
+        // each reader on the framing of its entry). Only a plain writer's
+        // merger has this second leg: a controlled write carries an ordering
+        // token that cannot be shared, and a coherent member is staged alone.
+        let intra_process = intra_process.map(|(mut entry, handle)| {
+            if self.service && !ib16_frame {
+                entry.set_service_frame();
+            }
+            (entry, handle)
+        });
+        let mut intra_body = PendingLocalEntry(
+            if self.service
+                && !ib16_frame
+                && !M::CONTROLLED
+                && coherent_stamp.is_none()
+                && intra_process.is_some()
+            {
+                let body = encoded.bytes();
+                match Self::prepare_intra_process_entry(
+                    body,
+                    body.len(),
+                    seq,
+                    unix_nanos_from_rtps_timestamp(source_ts),
+                    reception_ts,
+                    version,
+                    self.waits_for_room().then_some(&deadline),
+                    &self.counts.drops,
+                ) {
+                    Ok(entry) => Some(entry),
+                    Err(Error::WouldBlock) => {
+                        log::debug!(
+                            "[writer] slab pool full seq={}, skipping the body of a service sample",
+                            seq
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        Self::release_local_entry(intra_process);
+                        self.abandon_unpublished_sequence(seq, group_tag);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            },
+        );
 
         // Room in every co-located reader's history before the sample is
         // emitted on any leg: a RELIABLE local reader with none makes this
@@ -3025,6 +3273,29 @@ impl<T: DDS> DataWriter<T> {
                 }
             },
             _ => None,
+        };
+        // The body's room, reserved with the frame's before anything is emitted.
+        let body_admission = match intra_body.0.as_ref() {
+            Some((entry, _)) => match M::admit(
+                &self.merger,
+                entry,
+                rt::get_slab_pool_ref(),
+                &local_key,
+                self.waits_for_room().then_some(&deadline),
+                self.local_ordering::<M>(group_tag),
+            ) {
+                Ok(admission) => Some(admission),
+                Err(rt::RoomTimeout) => {
+                    drop(local_admission);
+                    self.abandon_before_emission(
+                        seq,
+                        intra_process.as_ref().map(|(_, h)| *h),
+                        group_tag,
+                    );
+                    return Err(Error::WriteTimeout);
+                }
+            },
+            None => None,
         };
 
         // Coherent-set markers for this sample (PID_COHERENT_SET /
@@ -3155,21 +3426,27 @@ impl<T: DDS> DataWriter<T> {
             #[cfg(not(feature = "security"))]
             let payload_sealed = false;
 
-            // Check if payload needs fragmentation (>8KB)
-            let use_fragmentation =
-                builder::should_fragment(payload_for_network.len()) && self.rtps_endpoint.is_some();
+            // Check if payload needs fragmentation (>8KB). A service frame is
+            // judged by the sample its packet carries, not by the frame
+            // (`service_frame_needs_fragments`).
+            let needs_fragments = if frame_family.is_some() {
+                builder::service_frame_needs_fragments(payload_for_network)
+            } else {
+                builder::should_fragment(payload_for_network.len())
+            };
+            let use_fragmentation = needs_fragments && self.rtps_endpoint.is_some();
 
             log::debug!(
                 "[writer] fragmentation decision: payload_len={} should_fragment={} rtps_endpoint={} use_fragmentation={}",
                 payload_for_network.len(),
-                builder::should_fragment(payload_for_network.len()),
+                needs_fragments,
                 self.rtps_endpoint.is_some(),
                 use_fragmentation
             );
 
             let sent_result = if use_fragmentation {
                 // Large payload: send as DATA_FRAG packets
-                // `use_fragmentation` is `should_fragment(len) &&
+                // `use_fragmentation` is `needs_fragments &&
                 // self.rtps_endpoint.is_some()`, built ~45 lines above, and
                 // nothing assigns `rtps_endpoint`
                 // anywhere in this file, so it cannot become None in between.
@@ -3187,15 +3464,23 @@ impl<T: DDS> DataWriter<T> {
                     let (coherent_sn, group_sn, _stamp) = self.coherent_context(seq);
                     (coherent_sn, group_sn)
                 });
-                let legacy_qos = builder::data_frag_inline_qos(
-                    &ctx,
-                    &self.topic,
-                    coherent_sn,
-                    group_sn,
-                    None,
-                    wire_key_hash_opt.as_ref(),
-                );
-                let spec_qos = group_tag.as_ref().map(|tag| {
+                // A service frame has one form: its identity goes in every
+                // fragment (`build_service_data_frag_packets_ts`), and it is
+                // never part of a coherent set or a GROUP.
+                let service_sample = frame_family.is_some();
+                let legacy_qos = if service_sample {
+                    Vec::new()
+                } else {
+                    builder::data_frag_inline_qos(
+                        &ctx,
+                        &self.topic,
+                        coherent_sn,
+                        group_sn,
+                        None,
+                        wire_key_hash_opt.as_ref(),
+                    )
+                };
+                let spec_qos = group_tag.as_ref().filter(|_| !service_sample).map(|tag| {
                     builder::data_frag_inline_qos(
                         &ctx,
                         &self.topic,
@@ -3205,7 +3490,12 @@ impl<T: DDS> DataWriter<T> {
                         wire_key_hash_opt.as_ref(),
                     )
                 });
-                let inline_qos_len = legacy_qos.len().max(spec_qos.as_ref().map_or(0, Vec::len));
+                let inline_qos_len = if service_sample {
+                    builder::service_frame_inline_qos_len(&self.topic, payload_for_network)
+                        .unwrap_or(0)
+                } else {
+                    legacy_qos.len().max(spec_qos.as_ref().map_or(0, Vec::len))
+                };
                 // GROUP routing can prepend an INFO_DST to isolate native SNs.
                 let routing_len = if self.wire_windows.is_group() { 16 } else { 0 };
                 live_frag_size = self
@@ -3215,6 +3505,16 @@ impl<T: DDS> DataWriter<T> {
                 // A zero budget follows the ordinary build-failure path below.
                 let mut frag_packets = if live_frag_size == 0 {
                     Vec::new()
+                } else if service_sample {
+                    builder::build_service_data_frag_packets_ts(
+                        &ctx,
+                        &self.topic,
+                        seq,
+                        payload_for_network,
+                        usize::from(live_frag_size),
+                        version,
+                        live_source_ts,
+                    )
                 } else {
                     builder::build_data_frag_packets_ts(
                         &ctx,
@@ -3260,8 +3560,7 @@ impl<T: DDS> DataWriter<T> {
                     }
                     plain
                 };
-                let plain_frag_form = group_tag
-                    .is_some()
+                let plain_frag_form = (group_tag.is_some() && !service_sample)
                     .then(|| LazyForm::new(&plain_frag_build));
                 if !legacy_qos.is_empty()
                     && !builder::put_inline_qos_in_first_fragment(&mut frag_packets, &legacy_qos)
@@ -3323,6 +3622,7 @@ impl<T: DDS> DataWriter<T> {
                     &frag_packets,
                     spec_frag_packets.as_deref(),
                     plain_frag_form.as_ref(),
+                    frame_family.map(|family| (family, seq)),
                 );
 
                 // Send multiple HEARTBEAT_FRAGs to improve reliability
@@ -3375,6 +3675,15 @@ impl<T: DDS> DataWriter<T> {
                                                 continue;
                                             }
                                         }
+                                        // The fragments of a service sample went to the
+                                        // readers of its family only: no other reader
+                                        // is told they exist.
+                                        if frame_family.is_some_and(|family| {
+                                            self.service_family_of_reader(&reader.endpoint_guid)
+                                                != Some(family)
+                                        }) {
+                                            continue;
+                                        }
                                         let mut dest_prefix = [0u8; 12];
                                         dest_prefix
                                             .copy_from_slice(&reader.participant_guid.as_bytes()[..12]);
@@ -3413,6 +3722,7 @@ impl<T: DDS> DataWriter<T> {
                                 // Not to a group anyone may listen on, for a
                                 // protected topic (`multicast_fallback_closed`).
                                 if !hbf_delivered
+                                    && frame_family.is_none()
                                     && !self.wire_windows.is_group()
                                     && !multicast_fallback_closed(
                                         self.discovery_fsm.as_deref(),
@@ -3471,7 +3781,20 @@ impl<T: DDS> DataWriter<T> {
                     None => builder::build_data_packet(&self.topic, seq, payload_for_network),
                 };
                 let plain_form = group_tag.is_some().then(|| LazyForm::new(&plain_build));
-                let rtps_packet = if let Some(ctx) = self.rtps_endpoint {
+                // A service writer sends a frame that fits as one DATA: the
+                // identity rides in the packet (inline QoS or the 16-byte
+                // prefix), not in the group or coherent-set forms below, which
+                // it never uses.
+                let rtps_packet = if let (true, Some(ctx)) = (self.service, self.rtps_endpoint) {
+                    builder::build_service_data_packet(
+                        &ctx,
+                        &self.topic,
+                        seq,
+                        payload_for_network,
+                        version,
+                        live_source_ts,
+                    )
+                } else if let Some(ctx) = self.rtps_endpoint {
                     // `source_ts`: already stamped once, up front (see
                     // `live_source_ts`'s declaration) -- not here, where a
                     // second `stamp_source_ts()` call would find the Cell
@@ -3519,6 +3842,7 @@ impl<T: DDS> DataWriter<T> {
                         "[writer] Skipping send: failed to build DATA packet for seq {}",
                         seq
                     );
+                    self.abandon_unpublished_sequence(seq, group_tag);
                     return Err(Error::BufferTooSmall);
                 }
 
@@ -3546,6 +3870,7 @@ impl<T: DDS> DataWriter<T> {
                     &rtps_packet,
                     spec_packet.as_deref().filter(|p| !p.is_empty()),
                     plain_form.as_ref(),
+                    frame_family.map(|family| (family, seq)),
                 )
             };
 
@@ -3662,6 +3987,19 @@ impl<T: DDS> DataWriter<T> {
                 self.local_ordering::<M>(group_tag),
                 orders,
             );
+            // The body of a service sample, to the plain local readers only
+            // (see `intra_body`). A plain writer's merger orders nothing.
+            if let (Some((body, _)), Some(body_admission)) = (intra_body.take(), body_admission) {
+                let _ = M::deliver(
+                    &self.merger,
+                    body_admission,
+                    body,
+                    rt::get_slab_pool_ref(),
+                    &local_key,
+                    self.local_ordering::<M>(group_tag),
+                    Default::default(),
+                );
+            }
             log::debug!(
                 "[MERGER] push topic='{}' seq={} success={} reader_count={}",
                 self.topic,
@@ -4306,6 +4644,13 @@ impl<T: DDS> DataWriter<T> {
         Ok(())
     }
 
+    /// Gives back the slab of a local entry that is not pushed.
+    fn release_local_entry(entry: Option<(rt::IndexEntry, rt::SlabHandle)>) {
+        if let Some((_, handle)) = entry {
+            rt::get_slab_pool_ref().release(handle);
+        }
+    }
+
     #[allow(clippy::missing_panics_doc)]
     // `drops` is the writer's own `WriterStats::drops`, raised beside the
     // telemetry drop: this is an associated fn (no `self`), and the
@@ -4446,6 +4791,12 @@ impl<T: DDS> DataWriter<T> {
         instance: &T,
         status_info: crate::protocol::builder::StatusInfoKind,
     ) -> Result<()> {
+        // A service endpoint has no instance lifecycle: nothing is sent for it.
+        if self.service {
+            return Err(Error::InvalidState(
+                "dispose and unregister are not defined for a service endpoint".into(),
+            ));
+        }
         if self.serialized_keys && instance.instance_key().is_none() {
             return Err(Error::InvalidState(
                 "serialized keyed writer requires instance metadata".into(),
@@ -4928,6 +5279,7 @@ impl<T: DDS> DataWriter<T> {
             &packet,
             spec_packet.as_deref().filter(|p| !p.is_empty()),
             plain_form.as_ref(),
+            None,
         );
         // The change is in the history from here, sent or not: announce it
         // as write() announces a sample. A HEARTBEAT is how a reliable reader
@@ -5601,6 +5953,96 @@ impl<T: DDS> DataWriter<T> {
             .is_some_and(|fsm| fsm.speaks_plain_group(&reader.prefix))
     }
 
+    /// The wire family recorded for `reader` when it matched this service
+    /// writer; `None` for a reader with no record.
+    fn service_family_of_reader(&self, reader: &GUID) -> Option<u8> {
+        self._match_token
+            .as_ref()
+            .and_then(|token| token.service_family_of(reader))
+    }
+
+    /// Whether the service sample `sn`, framed for `family`, goes to `reader`:
+    /// only a reader recorded with that family takes it. A reliable reader of
+    /// the other family is sent a GAP instead, so it does not wait for the
+    /// sequence number; a reader with no known family gets nothing (fail
+    /// closed).
+    fn service_reader_takes(
+        &self,
+        transport: &UdpTransport,
+        registry: &crate::core::discovery::EndpointRegistry,
+        reader: (GUID, GUID),
+        (family, sn): (u8, u64),
+        classic_window: bool,
+    ) -> bool {
+        let (endpoint_guid, participant_guid) = reader;
+        let reader_family = self.service_family_of_reader(&endpoint_guid);
+        if reader_family == Some(family) {
+            return true;
+        }
+        if reader_family.is_some() && self.reader_is_reliable(endpoint_guid) {
+            self.gap_service_sn(
+                transport,
+                registry,
+                endpoint_guid,
+                participant_guid,
+                sn,
+                classic_window,
+            );
+        }
+        false
+    }
+
+    /// Whether `reader` requested RELIABLE (its discovered QoS). `false` when
+    /// discovery does not know it.
+    fn reader_is_reliable(&self, reader: GUID) -> bool {
+        self.discovery_fsm
+            .as_ref()
+            .and_then(|fsm| fsm.current_endpoint(&self.topic, &reader))
+            .is_some_and(|endpoint| {
+                matches!(endpoint.qos.reliability, crate::qos::Reliability::Reliable)
+            })
+    }
+
+    /// Send `reader` the GAP for the service sample `sn`: it is not for that
+    /// reader, and a GAP carries no data. Unicast to the reader's locator, the
+    /// way its DATA would go; nothing when no locator is known.
+    fn gap_service_sn(
+        &self,
+        transport: &UdpTransport,
+        registry: &crate::core::discovery::EndpointRegistry,
+        reader: GUID,
+        participant: GUID,
+        sn: u64,
+        classic_window: bool,
+    ) {
+        let Some(ctx) = self.rtps_endpoint else {
+            return;
+        };
+        let mut pguid_bytes = [0u8; 16];
+        pguid_bytes[..12].copy_from_slice(&participant.as_bytes()[..12]);
+        pguid_bytes[12..16].copy_from_slice(&RTPS_ENTITYID_PARTICIPANT);
+        let participant_key = GUID::from_bytes(pguid_bytes);
+        let Some(endpoint) = registry
+            .get_reader_locator(&reader)
+            .or_else(|| registry.get(&participant_key))
+        else {
+            return;
+        };
+        let packet = super::nack::addressed_to(
+            &super::nack::plain_close_gap(&ctx, reader.entity_id, sn),
+            reader.prefix,
+        );
+        if packet.is_empty() {
+            return;
+        }
+        if let Err(e) =
+            self.wire_windows
+                .send_classed(transport, &packet, &endpoint, reader, classic_window)
+        {
+            log::debug!("[writer] service GAP to {} failed: {}", endpoint, e);
+        }
+    }
+
     /// Send `packet` to the writer's matched readers. A change of a GROUP
     /// Publisher's writer has up to three forms (plain):
     /// `spec_packet` for readers of the spec class, `plain` (no set
@@ -5617,15 +6059,23 @@ impl<T: DDS> DataWriter<T> {
         packet: &[u8],
         spec_packet: Option<&[u8]>,
         plain: Option<&LazyForm<'_, Vec<u8>>>,
+        service_frame: Option<(u8, u64)>,
     ) -> std::result::Result<(), std::io::Error> {
         // The multicast fallback reaches whoever listens on the group: not a
         // protected topic's (`multicast_fallback_closed`). Asked only when a
         // fallback is reached, never on the per-reader path.
+        // A service frame (`write_service`) is sent only to the matched readers
+        // of its own wire family, by the per-reader route below. It never takes
+        // a fallback, participant-level or multicast (fail closed). A
+        // plain sample has `service_frame == None` and is routed as before.
+        let service_sample = service_frame.is_some();
         let multicast_closed =
             || multicast_fallback_closed(self.discovery_fsm.as_deref(), &self.topic);
         let registry = match self.endpoint_registry {
             Some(ref r) => r,
-            None if multicast_closed() || self.wire_windows.is_group() => return Ok(()),
+            None if service_sample || multicast_closed() || self.wire_windows.is_group() => {
+                return Ok(())
+            }
             None => {
                 log::debug!("[writer] No endpoint_registry, falling back to data multicast");
                 return send_multicast_unless_group(
@@ -5639,7 +6089,7 @@ impl<T: DDS> DataWriter<T> {
         };
 
         if registry.is_empty() {
-            if multicast_closed() || self.wire_windows.is_group() {
+            if multicast_closed() || self.wire_windows.is_group() || service_sample {
                 return Ok(());
             }
             log::debug!("[writer] No endpoints in registry, falling back to data multicast");
@@ -5716,6 +6166,20 @@ impl<T: DDS> DataWriter<T> {
                 // QoS compatibility check (partition, etc.)
                 if !reader.compatible {
                     continue;
+                }
+                // A service sample goes only to a reader matched with this
+                // service writer in the frame's own family. Any other reader,
+                // or one not matched here, gets nothing (fail closed).
+                if let (true, Some(sample)) = (self.service, service_frame) {
+                    if !self.service_reader_takes(
+                        transport,
+                        registry,
+                        (reader.endpoint_guid, reader.participant_guid),
+                        sample,
+                        classic_window,
+                    ) {
+                        continue;
+                    }
                 }
 
                 // Shared-memory leg. The verdict was resolved once, at
@@ -5862,6 +6326,12 @@ impl<T: DDS> DataWriter<T> {
                 return Ok(());
             }
             // No readers found in FSM -- fall through to participant-level routing
+        }
+
+        // A service frame has been offered to every matched reader of its family
+        // above: no fallback carries it, participant-level or multicast.
+        if service_sample {
+            return Ok(());
         }
 
         // Fallback: participant-level routing (no discovery FSM, or no readers yet).
@@ -6034,13 +6504,19 @@ impl<T: DDS> DataWriter<T> {
     }
 
     /// Send multiple RTPS packets (DATA_FRAG) to discovered endpoints or multicast fallback.
+    ///
+    /// `service_frame` is the wire family and sequence number of a service
+    /// sample: its fragments go only to the matched readers of that family, by
+    /// the per-reader route, as `send_packet_to_endpoints_classed` sends its DATA.
     pub(super) fn send_packets_to_endpoints(
         &self,
         transport: &UdpTransport,
         packets: &[Vec<u8>],
         spec_packets: Option<&[Vec<u8>]>,
         plain: Option<&LazyForm<'_, Vec<Vec<u8>>>>,
+        service_frame: Option<(u8, u64)>,
     ) -> std::result::Result<(), std::io::Error> {
+        let service_sample = service_frame.is_some();
         let send_multicast = |pkts: &[Vec<u8>]| -> std::result::Result<(), std::io::Error> {
             if self.wire_windows.is_group() {
                 return Ok(());
@@ -6061,7 +6537,9 @@ impl<T: DDS> DataWriter<T> {
             || multicast_fallback_closed(self.discovery_fsm.as_deref(), &self.topic);
         let registry = match self.endpoint_registry {
             Some(ref r) => r,
-            None if multicast_closed() || self.wire_windows.is_group() => return Ok(()),
+            None if service_sample || multicast_closed() || self.wire_windows.is_group() => {
+                return Ok(())
+            }
             None => {
                 log::debug!(
                     "[writer] No endpoint_registry, falling back to multicast for {} fragments",
@@ -6072,7 +6550,7 @@ impl<T: DDS> DataWriter<T> {
         };
 
         if registry.is_empty() {
-            if multicast_closed() || self.wire_windows.is_group() {
+            if multicast_closed() || self.wire_windows.is_group() || service_sample {
                 return Ok(());
             }
             log::debug!(
@@ -6093,7 +6571,7 @@ impl<T: DDS> DataWriter<T> {
         if let Some(mdest) = self
             .frag_route
             .multicast_dest()
-            .filter(|_| !multicast_closed() && !self.wire_windows.is_group())
+            .filter(|_| !service_sample && !multicast_closed() && !self.wire_windows.is_group())
         {
             let mut all_sent = true;
             for packet in packets {
@@ -6138,6 +6616,19 @@ impl<T: DDS> DataWriter<T> {
                 }
                 if !reader.compatible {
                     continue;
+                }
+                // The fragments of a service sample go only to a reader matched
+                // in the sample's own family (see `service_reader_takes`).
+                if let (true, Some(sample)) = (self.service, service_frame) {
+                    if !self.service_reader_takes(
+                        transport,
+                        registry,
+                        (reader.endpoint_guid, reader.participant_guid),
+                        sample,
+                        classic_window,
+                    ) {
+                        continue;
+                    }
                 }
 
                 let mut pguid_bytes = [0u8; 16];
@@ -6221,6 +6712,12 @@ impl<T: DDS> DataWriter<T> {
             if delivered || !readers.is_empty() {
                 return Ok(());
             }
+        }
+
+        // The fragments of a service sample have been offered to every matched
+        // reader of its family above: no fallback carries them.
+        if service_sample {
+            return Ok(());
         }
 
         // Fallback: participant-level routing

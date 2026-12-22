@@ -198,6 +198,9 @@ pub(super) struct ReaderBindings {
     /// taken by its writer's door before the push (`cache::HELD_PLACE` for
     /// a RELIABLE KEEP_ALL reader); 0 when the door takes nothing.
     local_hold: u8,
+    /// Whether this reader is a service endpoint: on a service writer's
+    /// merger it takes the service frame entries, any other reader the bodies.
+    service: bool,
     /// The Subscriber's coherent presentation barrier, when this reader is
     /// attached to a Subscriber entity: its access brackets hold the
     /// delivery of a local coherent set (`coherent_publication`), and its
@@ -299,6 +302,7 @@ impl ReaderBindings {
         local_hold: u8,
         capture_identity: bool,
         access_gate: Option<Arc<super::coherent_barrier::CoherentPresentationBarrier>>,
+        service: bool,
     ) -> Self {
         let ordered_merge = access_gate
             .as_ref()
@@ -337,6 +341,7 @@ impl ReaderBindings {
             order_registered: std::sync::OnceLock::new(),
             group_replay: access_gate.as_ref().is_some_and(|gate| gate.group_scope()),
             access_gate,
+            service,
         }
     }
 
@@ -514,6 +519,14 @@ impl ReaderBindings {
                     true
                 },
             ) as rt::SampleGate)
+        } else {
+            gate
+        };
+        // On a service writer's merger the entries of the two framings are
+        // split by reader: a service reader takes the frame, any other the body.
+        // A service reader takes frames only, whatever writer it is bound to.
+        let gate = if self.service || merger.is_service_writer() {
+            Some(rt::framing_gate(self.service, gate))
         } else {
             gate
         };
@@ -2473,6 +2486,19 @@ impl<T: DDS + Clone> DataReader<T> {
 }
 
 impl<T: DDS> DataReader<T> {
+    /// keyed samples this reader refused because no key could be
+    /// extracted from them (acknowledged, never stored). 0 for a reader
+    /// without a key extractor.
+    pub fn key_rejections(&self) -> u64 {
+        self.subscriber_for_sample_lost
+            .as_ref()
+            .map_or(0, |subscriber| {
+                subscriber
+                    .key_rejections
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
     pub(super) fn ordered_reconcile(&self) {
         if let Some(order) = self.bindings.local_read_order() {
             order.reconcile(
@@ -3701,6 +3727,18 @@ impl<T: DDS> DataReader<T> {
     }
 }
 
+impl<T: DDS> DataReader<T> {
+    /// The 16-byte GUID of this reader's endpoint, `None` when the reader
+    /// has no matching state (no participant).
+    #[doc(hidden)]
+    pub fn endpoint_guid_bytes(&self) -> Option<[u8; 16]> {
+        self._match_token
+            .as_ref()?
+            .bound_local_guid()
+            .map(|guid| guid.as_bytes())
+    }
+}
+
 impl<T: DDS> Drop for DataReader<T> {
     fn drop(&mut self) {
         let _ordered_notices = self
@@ -3895,6 +3933,7 @@ mod network_ring_tests {
             0,
             false,
             None,
+            false,
         );
 
         assert!(bindings.network.is_some());

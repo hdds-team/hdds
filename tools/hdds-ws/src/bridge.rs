@@ -6,7 +6,7 @@
 //! Manages a DomainParticipant and creates dynamic readers/writers
 //! for topics requested by WebSocket clients.
 
-use crate::protocol::{SampleInfo, TopicInfo};
+use crate::protocol::{QosConfig, SampleInfo, TopicInfo};
 use dashmap::DashMap;
 use hdds::dds::{Participant, RawDataReader, RawDataWriter, TransportMode};
 use hdds::dynamic::json::{cdr_to_json_dynamic_with_version, raw_cdr_to_json};
@@ -26,6 +26,81 @@ pub struct BridgeSample {
     pub info: Option<SampleInfo>,
 }
 
+/// The QoS policies a client may ask for, in a form that can key a map.
+///
+/// Built from the RESOLVED `hdds::QoS`, not from the request, so that an
+/// absent field and an explicitly-stated default land on the same reader.
+/// The core policy enums do not derive `Hash`; the mapping below is
+/// exhaustive on purpose, so a new policy variant has to be given a key
+/// here instead of silently collapsing onto an existing one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct QosKey {
+    reliable: bool,
+    durability: DurabilityKey,
+    history: HistoryKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum DurabilityKey {
+    Volatile,
+    TransientLocal,
+    Transient,
+    Persistent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum HistoryKey {
+    KeepAll,
+    KeepLast(u32),
+}
+
+impl QosKey {
+    fn of(qos: &hdds::QoS) -> Self {
+        Self {
+            reliable: match qos.reliability {
+                hdds::qos::Reliability::BestEffort => false,
+                hdds::qos::Reliability::Reliable => true,
+            },
+            durability: match qos.durability {
+                hdds::qos::Durability::Volatile => DurabilityKey::Volatile,
+                hdds::qos::Durability::TransientLocal => DurabilityKey::TransientLocal,
+                hdds::qos::Durability::Transient => DurabilityKey::Transient,
+                hdds::qos::Durability::Persistent => DurabilityKey::Persistent,
+            },
+            history: match qos.history {
+                hdds::qos::History::KeepAll => HistoryKey::KeepAll,
+                hdds::qos::History::KeepLast(depth) => HistoryKey::KeepLast(depth),
+            },
+        }
+    }
+
+    /// Whether a reader with this QoS may be shared between sessions.
+    ///
+    /// A VOLATILE reader may: all a session gets from one is the live flow,
+    /// which a broadcast fan-out delivers to everyone. A durable one may
+    /// not. Durability is honoured once, when the reader matches a writer,
+    /// and `tokio::broadcast` replays nothing to a later receiver -- so a
+    /// second session would need the bridge to replay the history itself.
+    /// It cannot: a `RawSample` carries no instance identity, only bytes,
+    /// timestamps, a sequence number and a writer GUID, so a bridge-side
+    /// buffer could only replay "the last N samples, instances mixed",
+    /// which is not a keyed topic's history. Its own reader lets DDS do
+    /// that replay correctly, one sample per instance.
+    fn shares_a_reader(&self) -> bool {
+        matches!(self.durability, DurabilityKey::Volatile)
+    }
+}
+
+/// Identifies one bridge-side reader.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct SubscriptionKey {
+    topic: String,
+    qos: QosKey,
+    /// `0` for a reader sessions share; a unique id for one they must not,
+    /// which keeps it out of the lookup path without a second map.
+    exclusive: u64,
+}
+
 /// Active subscription state
 struct Subscription {
     /// Kept alive for proper shutdown (reader dropped = DDS reader unregistered).
@@ -40,15 +115,18 @@ struct Subscription {
 pub struct DdsBridge {
     domain_id: u32,
     participant: Arc<Participant>,
-    /// Active subscriptions: topic_name -> Subscription. Wrapped in `Arc` so
-    /// the per-topic reader task can self-remove its entry on exit (when the
-    /// last WebSocket client for a topic goes away, see `reader_task`'s
-    /// grace-period exit).
-    subscriptions: Arc<DashMap<String, Subscription>>,
+    /// Active subscriptions, keyed by topic AND requested QoS: two sessions
+    /// asking for different policies get different DDS readers, which is how
+    /// DDS itself models them. Wrapped in `Arc` so the per-reader task can
+    /// self-remove its entry on exit (when the last WebSocket client for
+    /// that key goes away, see `reader_task`'s grace-period exit).
+    subscriptions: Arc<DashMap<SubscriptionKey, Subscription>>,
     /// Writers for publishing: topic_name -> RawDataWriter (wrapped in Mutex for thread safety)
     writers: DashMap<String, Arc<Mutex<RawDataWriter>>>,
     /// Sequence counter for published messages
     publish_seq: AtomicU64,
+    /// Hands out the id that keeps an unshared reader out of the lookup path.
+    exclusive_seq: AtomicU64,
 }
 
 /// Use the same dependency-aware path for initial and late subscriptions.
@@ -67,6 +145,95 @@ fn resolve_topic_descriptor(
         }
     }
     None
+}
+
+/// True when an announced type name is a real DDS type, not the raw
+/// placeholder and not an empty name.
+fn is_real_type_name(type_name: &str) -> bool {
+    !type_name.is_empty() && type_name != hdds::PLACEHOLDER_TYPE_NAME
+}
+
+/// Period after which the core re-sends a type request (`GETTYPES_REQUEST_TIMEOUT`
+/// in the core type lookup handler). Mirrored here because the core constant is
+/// private.
+const TYPE_REQUEST_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a reader holds its samples while a typed layout stays pending.
+/// Twice the request retry period: a request lost on its first attempt gets
+/// its retry before the reader gives up and decodes raw.
+const TYPE_WAIT_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(TYPE_REQUEST_RETRY.as_secs() * 2);
+
+/// Lookup and poll cadence while a typed layout is pending.
+const TYPE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Lookup cadence otherwise: no typed layout pending, or the wait deadline passed.
+const TYPE_LOOKUP_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a reader does with the samples it sees on one tick.
+#[derive(Debug, PartialEq, Eq)]
+enum SampleAction {
+    Take,
+    Hold,
+}
+
+/// Outcome of one layout lookup for a topic.
+enum LayoutLookup<T> {
+    Resolved(T),
+    /// A real type is announced and the core answered "not yet".
+    Pending,
+    /// No real type to wait for, or every lookup failed for good.
+    Unavailable,
+}
+
+/// Decide what a reader does with its samples on one tick. Samples of a typed
+/// topic cannot be decoded without the layout, so while the layout is pending
+/// they stay in the reader cache; past the deadline they are decoded raw.
+fn sample_action(decoded: bool, layout_pending: bool, waited: std::time::Duration) -> SampleAction {
+    if decoded || !layout_pending || waited >= TYPE_WAIT_DEADLINE {
+        SampleAction::Take
+    } else {
+        SampleAction::Hold
+    }
+}
+
+/// Lookup cadence: tight while a typed layout is pending, relaxed otherwise, so
+/// a topic whose layout never resolves does not keep the lookup at poll speed.
+fn lookup_interval(layout_pending: bool, waited: std::time::Duration) -> std::time::Duration {
+    if layout_pending && waited < TYPE_WAIT_DEADLINE {
+        TYPE_RETRY_INTERVAL
+    } else {
+        TYPE_LOOKUP_IDLE
+    }
+}
+
+/// Resolve the layout of a topic's real-typed writers. `Pending` means the core
+/// answered "not yet" for at least one of them; a failure is not a reason to
+/// wait, so it yields `Unavailable` unless another writer is still pending.
+fn resolve_topic_layout(
+    participant: &Participant,
+    topic_name: &str,
+) -> LayoutLookup<Arc<TypeDescriptor>> {
+    let Ok(endpoints) = participant.discover_endpoints() else {
+        return LayoutLookup::Unavailable;
+    };
+    let mut pending = false;
+    for endpoint in endpoints {
+        if endpoint.topic_name != topic_name || endpoint.kind != DiscoveredEndpointKind::Writer {
+            continue;
+        }
+        let typed = is_real_type_name(&endpoint.type_name);
+        match participant.resolve_type_descriptor(&endpoint.endpoint_guid) {
+            Ok(Some(descriptor)) => return LayoutLookup::Resolved(descriptor),
+            Ok(None) => pending |= typed,
+            Err(error) => debug!("Cannot resolve layout for '{}': {}", topic_name, error),
+        }
+    }
+    if pending {
+        LayoutLookup::Pending
+    } else {
+        LayoutLookup::Unavailable
+    }
 }
 
 impl DdsBridge {
@@ -101,6 +268,7 @@ impl DdsBridge {
             subscriptions: Arc::new(DashMap::new()),
             writers: DashMap::new(),
             publish_seq: AtomicU64::new(0),
+            exclusive_seq: AtomicU64::new(1),
         })
     }
 
@@ -113,22 +281,39 @@ impl DdsBridge {
     pub async fn subscribe(
         &self,
         topic_name: &str,
+        qos: Option<&QosConfig>,
     ) -> Result<broadcast::Receiver<BridgeSample>, Box<dyn std::error::Error + Send + Sync>> {
-        // Fast path: an existing subscription for this topic -- just hand out
+        let requested = match qos {
+            Some(config) => config.to_dds()?,
+            None => hdds::QoS::default(),
+        };
+        let qos_key = QosKey::of(&requested);
+        let key = SubscriptionKey {
+            topic: topic_name.to_string(),
+            qos: qos_key,
+            exclusive: if qos_key.shares_a_reader() {
+                0
+            } else {
+                self.exclusive_seq.fetch_add(1, Ordering::Relaxed)
+            },
+        };
+
+        // Fast path: an existing subscription for this key -- just hand out
         // another broadcast::Receiver. No DashMap::entry() here to avoid
-        // contending the shard lock with concurrent subscribe() calls.
-        if let Some(sub) = self.subscriptions.get(topic_name) {
+        // contending the shard lock with concurrent subscribe() calls. An
+        // unshared key never hits this, since its id is fresh.
+        if let Some(sub) = self.subscriptions.get(&key) {
             debug!("Reusing existing subscription for topic '{}'", topic_name);
             return Ok(sub.sender.subscribe());
         }
 
         // Slow path: no entry yet. Use `entry()` so the check-then-insert is
-        // atomic across concurrent subscribe() calls for the *same* topic.
+        // atomic across concurrent subscribe() calls for the *same* key.
         // Without this, two near-simultaneous subscribers both saw the
         // vacant state, both called `create_raw_reader`, both inserted, and
         // one winner's subscription was silently overwritten -- leaving an
         // orphan DDS reader attached to the participant.
-        match self.subscriptions.entry(topic_name.to_string()) {
+        match self.subscriptions.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(e) => {
                 debug!(
                     "Another task created subscription for '{}' between our get() and entry() -- reusing",
@@ -156,8 +341,12 @@ impl DdsBridge {
                     );
                 }
 
-                // Create DDS raw reader
-                let reader = self.participant.create_raw_reader(topic_name, None)?;
+                // Create DDS raw reader with the QoS the client asked for.
+                // `None` here would be `unwrap_or_default()` inside the core,
+                // so an absent request and a default one are the same reader.
+                let reader = self
+                    .participant
+                    .create_raw_reader(topic_name, Some(requested))?;
                 let reader = Arc::new(reader);
 
                 // Create broadcast channel for this topic
@@ -177,7 +366,6 @@ impl DdsBridge {
                 // away -- this avoids the "zombie reader_task" leak where
                 // unsubscribed topics kept a DDS reader + a tokio task
                 // running for the life of the process.
-                let topic = topic_name.to_string();
                 let tx_clone = tx;
                 let reader_clone = reader;
                 let desc_clone = type_descriptor;
@@ -186,7 +374,7 @@ impl DdsBridge {
 
                 tokio::spawn(async move {
                     Self::reader_task(
-                        topic,
+                        key,
                         reader_clone,
                         tx_clone,
                         desc_clone,
@@ -220,12 +408,12 @@ impl DdsBridge {
     /// reusing a closed sender. The grace window tolerates brief reconnects
     /// and per-client task-spawn delays.
     async fn reader_task(
-        topic_name: String,
+        key: SubscriptionKey,
         reader: Arc<RawDataReader>,
         tx: broadcast::Sender<BridgeSample>,
         initial_descriptor: Option<Arc<TypeDescriptor>>,
         participant: Arc<Participant>,
-        subscriptions: Arc<DashMap<String, Subscription>>,
+        subscriptions: Arc<DashMap<SubscriptionKey, Subscription>>,
     ) {
         /// Number of consecutive idle ticks with zero broadcast receivers
         /// before the task self-terminates. Deliberately counted in ticks,
@@ -242,9 +430,11 @@ impl DdsBridge {
         /// adds up (7 topics x 100 Hz = 700 wakeups/s).
         const IDLE_POLL_MS: u64 = 100;
 
+        let topic_name = key.topic.clone();
         info!(
-            "Reader for '{}' started (dynamic decoding: {})",
+            "Reader for '{}' started (qos: {:?}, dynamic decoding: {})",
             topic_name,
+            key.qos,
             initial_descriptor.is_some()
         );
 
@@ -252,6 +442,10 @@ impl DdsBridge {
         let mut next_type_lookup = tokio::time::Instant::now();
         let mut idle_ticks: u32 = 0;
         let mut empty_poll_ticks: u32 = 0;
+        // Set while the topic announces a real type and its layout is still
+        // unresolved: samples are held from this instant.
+        let mut typed_since: Option<tokio::time::Instant> = None;
+        let mut warned_raw_fallback = false;
 
         loop {
             // Self-terminate when no WebSocket clients have been listening
@@ -268,7 +462,7 @@ impl DdsBridge {
                     );
                     // Drop our entry so the next subscribe() creates a fresh
                     // reader+sender pair rather than handing out a closed one.
-                    subscriptions.remove(&topic_name);
+                    subscriptions.remove(&key);
                     break;
                 }
             } else {
@@ -277,53 +471,37 @@ impl DdsBridge {
 
             // Retry the complete dependency closure, not just the root.
             if type_descriptor.is_none() && tokio::time::Instant::now() >= next_type_lookup {
-                next_type_lookup =
-                    tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-                type_descriptor = resolve_topic_descriptor(&participant, &topic_name);
-                if type_descriptor.is_some() {
-                    info!(
-                        "Resolved complete layout for '{}' - enabling dynamic CDR decoding",
-                        topic_name
-                    );
-                }
+                next_type_lookup = Self::retry_type_lookup(
+                    &participant,
+                    &topic_name,
+                    &mut type_descriptor,
+                    &mut typed_since,
+                );
+            }
+
+            // Hold the samples of a typed topic while its layout is pending;
+            // past the deadline, decode them raw, with one warning.
+            let now = tokio::time::Instant::now();
+            let waited =
+                typed_since.map_or(std::time::Duration::ZERO, |since| now.duration_since(since));
+            if typed_since.is_some() && !warned_raw_fallback && waited >= TYPE_WAIT_DEADLINE {
+                warn!(
+                    "Topic '{}' announces a type but its layout did not resolve within {:?}; \
+                     decoding its samples as raw CDR from now on",
+                    topic_name, TYPE_WAIT_DEADLINE
+                );
+                warned_raw_fallback = true;
+            }
+            if sample_action(type_descriptor.is_some(), typed_since.is_some(), waited)
+                == SampleAction::Hold
+            {
+                tokio::time::sleep(TYPE_RETRY_INTERVAL).await;
+                continue;
             }
 
             // Poll for data
-            let mut samples_in_batch = 0usize;
-            match reader.try_take_raw_with_encoding() {
-                Ok(samples) => {
-                    for (raw_sample, cdr_version) in samples {
-                        samples_in_batch += 1;
-                        // Convert raw CDR to JSON
-                        let json_value = if let Some(ref desc) = type_descriptor {
-                            // Use XTypes dynamic decoding
-                            cdr_to_json_dynamic_with_version(&raw_sample.payload, desc, cdr_version)
-                        } else {
-                            // Fallback to basic decoding
-                            raw_cdr_to_json(&raw_sample.payload)
-                        };
-
-                        let sample = BridgeSample {
-                            topic: topic_name.clone(),
-                            data: json_value,
-                            info: Some(SampleInfo {
-                                source_timestamp_ms: system_time_to_ms(raw_sample.source_timestamp),
-                                reception_timestamp_ms: system_time_to_ms(
-                                    raw_sample.reception_timestamp,
-                                ),
-                                sequence: raw_sample.sequence_number,
-                                writer_guid: Some(format!("{:?}", raw_sample.writer_guid)),
-                            }),
-                        };
-
-                        // Send to all WebSocket clients (ignore if no receivers)
-                        let _ = tx.send(sample);
-                    }
-                }
-                Err(e) => {
-                    warn!("Read error on '{}': {}", topic_name, e);
-                }
-            }
+            let samples_in_batch =
+                Self::drain_samples(&reader, &topic_name, type_descriptor.as_ref(), &tx);
 
             // Adaptive poll cadence: 10 ms while data is flowing (keep
             // WebSocket-visible latency sharp), 100 ms once the topic has
@@ -341,6 +519,105 @@ impl DdsBridge {
                 IDLE_POLL_MS
             };
             tokio::time::sleep(tokio::time::Duration::from_millis(sleep_ms)).await;
+        }
+    }
+
+    /// One layout-discovery attempt for a topic still lacking a decoder.
+    /// Updates the descriptor and the pending-since instant, and returns the
+    /// instant of the next attempt.
+    fn retry_type_lookup(
+        participant: &Participant,
+        topic_name: &str,
+        type_descriptor: &mut Option<Arc<TypeDescriptor>>,
+        typed_since: &mut Option<tokio::time::Instant>,
+    ) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        match resolve_topic_layout(participant, topic_name) {
+            LayoutLookup::Resolved(descriptor) => {
+                info!(
+                    "Resolved complete layout for '{}' - enabling dynamic CDR decoding",
+                    topic_name
+                );
+                *type_descriptor = Some(descriptor);
+                *typed_since = None;
+            }
+            LayoutLookup::Pending => {
+                if typed_since.is_none() {
+                    *typed_since = Some(now);
+                }
+            }
+            LayoutLookup::Unavailable => *typed_since = None,
+        }
+        let waited =
+            typed_since.map_or(std::time::Duration::ZERO, |since| now.duration_since(since));
+        now + lookup_interval(typed_since.is_some(), waited)
+    }
+
+    /// Take every pending sample from the reader, decode it and broadcast it.
+    /// Returns the number of samples taken.
+    fn drain_samples(
+        reader: &RawDataReader,
+        topic_name: &str,
+        type_descriptor: Option<&Arc<TypeDescriptor>>,
+        tx: &broadcast::Sender<BridgeSample>,
+    ) -> usize {
+        let mut samples_in_batch = 0usize;
+        match reader.try_take_raw_with_encoding() {
+            Ok(samples) => {
+                for (raw_sample, cdr_version) in samples {
+                    samples_in_batch += 1;
+                    // Convert raw CDR to JSON
+                    let json_value = if let Some(desc) = type_descriptor {
+                        // Use XTypes dynamic decoding
+                        cdr_to_json_dynamic_with_version(&raw_sample.payload, desc, cdr_version)
+                    } else {
+                        // Fallback to basic decoding
+                        raw_cdr_to_json(&raw_sample.payload)
+                    };
+
+                    let sample = BridgeSample {
+                        topic: topic_name.to_owned(),
+                        data: json_value,
+                        info: Some(SampleInfo {
+                            source_timestamp_ms: system_time_to_ms(raw_sample.source_timestamp),
+                            reception_timestamp_ms: system_time_to_ms(
+                                raw_sample.reception_timestamp,
+                            ),
+                            sequence: raw_sample.sequence_number,
+                            writer_guid: Some(format!("{:?}", raw_sample.writer_guid)),
+                        }),
+                    };
+
+                    // Send to all WebSocket clients (ignore if no receivers)
+                    let _ = tx.send(sample);
+                }
+            }
+            Err(e) => {
+                warn!("Read error on '{}': {}", topic_name, e);
+            }
+        }
+        samples_in_batch
+    }
+
+    /// Warn once, when a topic's writer is created, if discovery already shows
+    /// a real type on that topic: raw publishes cannot satisfy such a reader.
+    fn warn_if_topic_is_typed(&self, topic_name: &str) {
+        let Ok(endpoints) = self.participant.discover_endpoints() else {
+            return;
+        };
+        // Every endpoint, not one per topic: discover_topics() reports the
+        // first writer's type, so a placeholder writer would hide a typed reader.
+        let typed = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.topic_name == topic_name)
+            .find(|endpoint| is_real_type_name(&endpoint.type_name));
+        if let Some(endpoint) = typed {
+            warn!(
+                "Topic '{}' announces type '{}': this bridge publishes a single CDR string, \
+                 so unless that type is a single string its readers cannot decode the \
+                 sample; send the CDR bytes in '_raw' instead",
+                topic_name, endpoint.type_name
+            );
         }
     }
 
@@ -372,6 +649,7 @@ impl DdsBridge {
             // so a peer expecting that convention is not surprised.
             let qos = hdds::QoS::default().data_representation_xcdr1();
             let writer = self.participant.create_raw_writer(topic_name, Some(qos))?;
+            self.warn_if_topic_is_typed(topic_name);
             let writer = Arc::new(Mutex::new(writer));
             self.writers.insert(topic_name.to_string(), writer.clone());
             writer
@@ -390,23 +668,6 @@ impl DdsBridge {
         debug!("Published to '{}' (seq={})", topic_name, seq);
 
         Ok(seq)
-    }
-
-    /// Unsubscribe from a topic -- force-removes the bridge-side entry.
-    ///
-    /// NOTE: This does NOT directly cancel the associated `reader_task`.
-    /// The task exits via its own grace-period check in `reader_task`
-    /// (see `RECEIVER_GRACE_TICKS`), once the dropped `sender` leads to
-    /// `tx.receiver_count() == 0` for long enough. The normal unsubscribe
-    /// path is `ClientSession::handle_unsubscribe`, which aborts the
-    /// per-session forwarding task -- its broadcast receiver drops,
-    /// `reader_task` eventually sees zero receivers, and self-cleans. This
-    /// method is retained for admin / force-cleanup scenarios only.
-    #[allow(dead_code)]
-    pub fn unsubscribe(&self, topic_name: &str) {
-        if self.subscriptions.remove(topic_name).is_some() {
-            info!("Unsubscribed from topic '{}'", topic_name);
-        }
     }
 
     /// List discovered topics
@@ -608,6 +869,148 @@ mod tests {
         let encoded = base64_encode(&data);
         let decoded = base64_decode(&encoded).expect("must roundtrip");
         assert_eq!(data, decoded);
+    }
+
+    #[test]
+    fn test_reader_holds_samples_only_while_a_typed_layout_is_pending() {
+        use std::time::Duration;
+        let just_before = TYPE_WAIT_DEADLINE - Duration::from_millis(1);
+        // Decoded: take.
+        assert_eq!(
+            sample_action(true, true, Duration::ZERO),
+            SampleAction::Take
+        );
+        // Nothing pending (untyped topic, or no lookup can succeed): take at once, raw.
+        assert_eq!(
+            sample_action(false, false, Duration::ZERO),
+            SampleAction::Take
+        );
+        // Pending: hold, early on and just before the deadline.
+        assert_eq!(
+            sample_action(false, true, Duration::ZERO),
+            SampleAction::Hold
+        );
+        assert_eq!(sample_action(false, true, just_before), SampleAction::Hold);
+        // Pending past the deadline: raw fallback.
+        assert_eq!(
+            sample_action(false, true, TYPE_WAIT_DEADLINE),
+            SampleAction::Take
+        );
+    }
+
+    #[test]
+    fn test_lookup_cadence_tightens_while_pending_and_relaxes_after_the_deadline() {
+        use std::time::Duration;
+        let just_before = TYPE_WAIT_DEADLINE - Duration::from_millis(1);
+        assert_eq!(lookup_interval(true, Duration::ZERO), TYPE_RETRY_INTERVAL);
+        assert_eq!(lookup_interval(true, just_before), TYPE_RETRY_INTERVAL);
+        assert_eq!(lookup_interval(true, TYPE_WAIT_DEADLINE), TYPE_LOOKUP_IDLE);
+        assert_eq!(lookup_interval(false, Duration::ZERO), TYPE_LOOKUP_IDLE);
+    }
+
+    #[test]
+    fn test_wait_deadline_outlasts_one_type_request_retry() {
+        // Strictly longer than the retry period, with room for the retry itself.
+        assert!(TYPE_WAIT_DEADLINE > TYPE_REQUEST_RETRY);
+        assert!(TYPE_WAIT_DEADLINE >= TYPE_REQUEST_RETRY * 2);
+    }
+
+    #[test]
+    fn test_publish_warns_only_for_a_real_type_name() {
+        assert!(!is_real_type_name(""));
+        assert!(!is_real_type_name(hdds::PLACEHOLDER_TYPE_NAME));
+        assert!(is_real_type_name("std_msgs::msg::String"));
+        assert!(is_real_type_name("SensorReading"));
+    }
+
+    /// Count what a bridge receiver gets, stopping as soon as `want` samples
+    /// have arrived, or when the window closes.
+    async fn collect(
+        mut rx: broadcast::Receiver<BridgeSample>,
+        want: usize,
+        window_secs: u64,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(window_secs);
+        let mut seen = 0usize;
+        while tokio::time::Instant::now() < deadline && seen < want.max(1) {
+            match rx.try_recv() {
+                Ok(_) => seen += 1,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                }
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    /// A DURABILITY request must be honoured, and honoured for EVERY
+    /// session rather than only the one that happened to arrive first.
+    ///
+    /// The sample is published exactly once, before anything subscribes, so
+    /// the only way to see it later is for the bridge reader to really be
+    /// TRANSIENT_LOCAL and for the writer to replay it on match. The
+    /// VOLATILE leg runs the same setup in reverse: it must receive
+    /// nothing. Without it, a pass could just mean "a subscription receives
+    /// live traffic", which proves nothing about durability.
+    #[tokio::test]
+    async fn a_durability_request_is_honoured_for_every_session() {
+        let domain = hdds::test_support::domains::unique_domain();
+        let domain_id = domain.id();
+        std::mem::forget(domain);
+        let topic = "ws_qos_transient_local_history";
+
+        let bridge = DdsBridge::new(domain_id, "ws-qos-probe", "udp")
+            .await
+            .expect("bridge should start");
+
+        let native = hdds::Participant::builder("ws-qos-probe-writer")
+            .domain_id(domain_id)
+            .with_transport(hdds::TransportMode::UdpMulticast)
+            .build()
+            .expect("native participant");
+        let writer = native
+            .create_raw_writer(topic, Some(hdds::QoS::reliable().transient_local()))
+            .expect("durable writer");
+        writer.write_raw(b"the join event").expect("write");
+
+        let durable = QosConfig {
+            reliability: Some("reliable".into()),
+            durability: Some("transient_local".into()),
+            history_depth: None,
+        };
+
+        let first = bridge
+            .subscribe(topic, Some(&durable))
+            .await
+            .expect("first durable subscribe");
+        assert_eq!(
+            collect(first, 1, 15).await,
+            1,
+            "a TRANSIENT_LOCAL subscriber must receive history published before it existed"
+        );
+
+        let second = bridge
+            .subscribe(topic, Some(&durable))
+            .await
+            .expect("second durable subscribe");
+        assert_eq!(
+            collect(second, 1, 15).await,
+            1,
+            "the second session must get that same history, not an empty live stream"
+        );
+
+        let volatile = bridge
+            .subscribe(topic, None)
+            .await
+            .expect("volatile subscribe");
+        assert_eq!(
+            collect(volatile, 1, 3).await,
+            0,
+            "a VOLATILE subscriber must NOT be given history: this leg proves the test can fail"
+        );
+
+        drop(writer);
     }
 
     /// Real path: `DdsBridge::publish` must create a writer that actually

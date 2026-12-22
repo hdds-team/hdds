@@ -1,0 +1,7 @@
+# A large string in; its length and its FNV-1a 64 checksum out, and the string
+# itself back, so the reply is as large as the request.
+string payload
+---
+uint32 length
+uint64 checksum
+string payload

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 # Copyright (c) 2025-2026 naskel.com
 #
-# pkg-config file for the HDDS C API. `make install-c` substitutes @PREFIX@
-# and @VERSION@ and installs it as <prefix>/lib/pkgconfig/hdds_c.pc.
+# pkg-config file for the HDDS C API. `make install-c` substitutes the PREFIX
+# and VERSION placeholders below and installs it as <prefix>/lib/pkgconfig/hdds_c.pc.
 #
 #   cc app.c $(pkg-config --cflags --libs hdds_c)        # links libhdds_c.so
 #   cc app.c $(pkg-config --cflags hdds_c) <prefix>/lib/libhdds_c.a -lpthread -ldl -lm

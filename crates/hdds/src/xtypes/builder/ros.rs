@@ -50,12 +50,12 @@ type RosMessageTypesupportHandleFunction = Option<
     ) -> *const rosidl_message_type_support_t,
 >;
 
-type RosMessageGetTypeHashFunction =
-    Option<unsafe extern "C" fn(*const rosidl_message_type_support_t) -> *const rosidl_type_hash_t>;
-type RosMessageGetTypeDescriptionFunction =
-    Option<unsafe extern "C" fn(*const rosidl_message_type_support_t) -> *const c_void>;
-type RosMessageGetTypeDescriptionSourcesFunction =
-    Option<unsafe extern "C" fn(*const rosidl_message_type_support_t) -> *const c_void>;
+/// Type support identifiers whose handles the walker accepts. A new layout (for
+/// example the C++ one) is added here and nowhere else.
+const SUPPORTED_TYPESUPPORT_IDENTIFIERS: &[&str] = &[
+    "rosidl_typesupport_introspection_c",
+    "rosidl_typesupport_introspection_cpp",
+];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -134,6 +134,18 @@ pub enum RosIntrospectionLayout {
     PreJazzy,
     /// Jazzy and later: `is_key_` and `has_any_key_member_` present.
     WithKeyFields,
+}
+
+/// Which introspection flavour a type support handle carries. The flavour is
+/// read from the handle's identifier and carried on [`RosMessageMetadata`], so
+/// every walker picks the access rules (C structs or C++ objects) per handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypesupportFlavour {
+    /// `rosidl_typesupport_introspection_c`: plain C structs.
+    C,
+    /// `rosidl_typesupport_introspection_cpp`: C++ objects. Strings and
+    /// sequences are C++ containers and need the C++ runtime.
+    Cpp,
 }
 
 /// Any address below this is not a member array; it is a `bool` plus padding
@@ -473,13 +485,15 @@ pub fn resolve_ros_introspection_layout_from_env() -> RosIntrospectionLayout {
 
 #[repr(C)]
 /// Type support entry point for ROS 2 messages exposed via `rosidl_typesupport_introspection_c`.
+///
+/// Only the three fields shared by every ROS 2 distribution are mirrored. Later
+/// distributions append hash and type-description accessors to the C struct; those
+/// fields do not exist on every distribution, so they are never read here. The
+/// type hash is supplied by the caller, see [`RosMessageMetadata::from_type_support_with_hash`].
 pub struct rosidl_message_type_support_t {
     pub typesupport_identifier: *const c_char,
     pub data: *const c_void,
     pub func: RosMessageTypesupportHandleFunction,
-    pub get_type_hash_func: RosMessageGetTypeHashFunction,
-    pub get_type_description_func: RosMessageGetTypeDescriptionFunction,
-    pub get_type_description_sources_func: RosMessageGetTypeDescriptionSourcesFunction,
 }
 
 /// Decoded ROS metadata (namespace, name, hash).
@@ -489,6 +503,7 @@ pub struct RosMessageMetadata {
     pub members: *const rosidl_typesupport_introspection_c__MessageMembers,
     pub namespace: String,
     pub name: String,
+    /// Type name in DDS form, e.g. `std_msgs::msg::dds_::String_`.
     pub fqn: String,
     pub hash_version: u8,
     pub hash_value: [u8; ROS_HASH_SIZE],
@@ -497,9 +512,47 @@ pub struct RosMessageMetadata {
     /// walker reads it from here; nothing on a walking path consults a
     /// process-global or the environment.
     pub layout: RosIntrospectionLayout,
+    /// The flavour of the handle this metadata was read from.
+    pub flavour: TypesupportFlavour,
+}
+
+/// Refuses a handle whose identifier the walker does not read, and reports
+/// the flavour of the handle it accepts.
+///
+/// This runs before `data` is touched: an outer `rosidl_typesupport_c` handle keeps a
+/// different object behind `data`, and reading it as `MessageMembers` is undefined.
+///
+/// # Safety
+///
+/// `type_support` must be non-null and point to a readable handle.
+unsafe fn check_typesupport_identifier(
+    type_support: *const rosidl_message_type_support_t,
+) -> Result<TypesupportFlavour, RosidlError> {
+    let identifier_ptr = (*type_support).typesupport_identifier;
+    if identifier_ptr.is_null() {
+        return Err(RosidlError::UnsupportedTypeSupport {
+            identifier: String::new(),
+        });
+    }
+    let identifier = CStr::from_ptr(identifier_ptr).to_str()?;
+    if !SUPPORTED_TYPESUPPORT_IDENTIFIERS.contains(&identifier) {
+        return Err(RosidlError::UnsupportedTypeSupport {
+            identifier: identifier.to_string(),
+        });
+    }
+    if identifier == "rosidl_typesupport_introspection_cpp" {
+        Ok(TypesupportFlavour::Cpp)
+    } else {
+        Ok(TypesupportFlavour::C)
+    }
 }
 
 impl RosMessageMetadata {
+    /// Reads the metadata of a type support without a type hash.
+    ///
+    /// The hash is reported as version 0 and all-zero bytes. Callers that need the
+    /// hash (type registration, graph endpoints) use [`Self::from_type_support_with_hash`].
+    ///
     /// # Safety
     ///
     /// `type_support` must be a valid pointer produced by `rosidl_typesupport_introspection_c`
@@ -507,9 +560,29 @@ impl RosMessageMetadata {
     pub unsafe fn from_type_support(
         type_support: *const rosidl_message_type_support_t,
     ) -> Result<Self, RosidlError> {
+        Self::from_type_support_with_hash(type_support, None)
+    }
+
+    /// Reads the metadata of a type support, recording `type_hash` as its RIHS hash.
+    ///
+    /// The hash is an input, not something read from the handle: the caller obtains it on
+    /// the side that was compiled against the distribution's own headers. `None` means the
+    /// distribution exposes no hash, and the metadata carries version 0 and zero bytes.
+    ///
+    /// # Safety
+    ///
+    /// `type_support` must be a valid pointer produced by `rosidl_typesupport_introspection_c`
+    /// and remain alive (including nested metadata) for the duration of this call.
+    /// `type_hash`, when present, must reference a readable hash object.
+    pub unsafe fn from_type_support_with_hash(
+        type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
+    ) -> Result<Self, RosidlError> {
         if type_support.is_null() {
             return Err(RosidlError::NullTypeSupport);
         }
+
+        let flavour = check_typesupport_identifier(type_support)?;
 
         let handle = &*type_support;
         if handle.data.is_null() {
@@ -538,27 +611,17 @@ impl RosMessageMetadata {
                 .to_string()
         };
 
+        // DDS form: "<namespace>::dds_::<name>_", the name ROS 2 middlewares put on the wire.
         let fqn = if namespace.is_empty() {
-            name.clone()
+            format!("dds_::{name}_")
         } else {
-            format!("{namespace}::{name}")
+            format!("{namespace}::dds_::{name}_")
         };
 
-        // Hash is optional - some ROS2 type support structures (especially from
-        // rosidl_typesupport_introspection_c) may not have the hash function.
-        // Use zeroed hash when not available - serialization/deserialization works without it.
-        let (hash_version, hash_value) = match handle.get_type_hash_func {
-            Some(hash_func) => {
-                let hash_ptr = hash_func(type_support);
-                if hash_ptr.is_null() {
-                    (0u8, [0u8; ROS_HASH_SIZE])
-                } else {
-                    let hash = &*hash_ptr;
-                    let mut value = [0u8; ROS_HASH_SIZE];
-                    value.copy_from_slice(&hash.value[..ROS_HASH_SIZE]);
-                    (hash.version, value)
-                }
-            }
+        // Serialization and deserialization do not need the hash; without one the
+        // metadata carries version 0 and zeroed bytes.
+        let (hash_version, hash_value) = match type_hash {
+            Some(hash) => (hash.version, hash.value),
             None => (0u8, [0u8; ROS_HASH_SIZE]),
         };
 
@@ -573,6 +636,7 @@ impl RosMessageMetadata {
             hash_version,
             hash_value,
             layout,
+            flavour,
         })
     }
 }
@@ -626,6 +690,8 @@ impl TypeObjectBuilder<'_> {
         Ok(handle)
     }
 
+    /// Builds a TypeObject without a type hash (see [`RosMessageMetadata::from_type_support`]).
+    ///
     /// # Safety
     ///
     /// `type_support` must be a valid pointer to a `rosidl_message_type_support_t` generated by
@@ -635,7 +701,21 @@ impl TypeObjectBuilder<'_> {
         distro: Distro,
         type_support: *const rosidl_message_type_support_t,
     ) -> Result<TypeObjectHandle, RosidlError> {
-        let metadata = RosMessageMetadata::from_type_support(type_support)?;
+        Self::from_ros_type_support_with_hash(distro, type_support, None)
+    }
+
+    /// Builds a TypeObject that carries `type_hash` as its RIHS hash.
+    ///
+    /// # Safety
+    ///
+    /// Same requirements as [`Self::from_ros_type_support`]; `type_hash`, when present, must
+    /// reference a readable hash object.
+    pub unsafe fn from_ros_type_support_with_hash(
+        distro: Distro,
+        type_support: *const rosidl_message_type_support_t,
+        type_hash: Option<&rosidl_type_hash_t>,
+    ) -> Result<TypeObjectHandle, RosidlError> {
+        let metadata = RosMessageMetadata::from_type_support_with_hash(type_support, type_hash)?;
         Self::from_ros_metadata(distro, metadata)
     }
 

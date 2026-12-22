@@ -16,6 +16,7 @@
 set -uo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SKIP_CODE=77
 
 DISTRO=""
@@ -101,6 +102,11 @@ if [[ "$PREPARE" == "1" || ! -f "${CARGO_DIR}/config.toml" || ! -d "$VENDOR_DIR"
     fi
 fi
 
+TREE_IDENTITY=$("$HERE/tree-identity.sh") || {
+    echo "FAIL: could not compute the tree identity (see above)" >&2
+    exit 1
+}
+
 docker volume create "$VOLUME" >/dev/null
 
 echo "[gate-ros2-build] distro=${DISTRO} image=${IMAGE} profile=${PROFILE}"
@@ -112,6 +118,7 @@ docker run --rm \
     -v "${VENDOR_DIR}:/vendor:ro" \
     -e "ROS_DISTRO=${DISTRO}" \
     -e "HDDS_RUST_PROFILE=${PROFILE}" \
+    -e "HDDS_TREE_IDENTITY=${TREE_IDENTITY}" \
     "$IMAGE" \
     bash /hdds/tools/docker-ros2/in-container/build-rmw.sh
 rc=$?

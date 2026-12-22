@@ -1,0 +1,3 @@
+// The ROS 2 DDS form of typeobject_corpus.idl's InnerL: rosidl and the ROS 2
+// middlewares name a message type with an empty namespace "dds_::<name>_".
+module dds_ { @final struct InnerL_ { long x; }; };

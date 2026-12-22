@@ -47,8 +47,8 @@ Threading and safety contract:
 - ``on_liveliness_changed`` reports the matched writers alive and not
   alive. ``on_liveliness_lost`` reports this writer (MANUAL_BY_PARTICIPANT,
   MANUAL_BY_TOPIC only) failing to assert within its lease.
-  ``on_sample_lost`` is never called yet: the core does not raise that
-  status.
+  ``on_sample_lost`` is called when the reader counts samples as lost,
+  with the total count and the change since the last report.
 - Installed listeners are removed at interpreter exit (``atexit``), so no
   callback reaches a finalizing interpreter.
 

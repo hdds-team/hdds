@@ -53,7 +53,7 @@ test-support = []  # Exposes `test_support` (UDP port reservation with retry) ou
 fast-consumer-gate = []
 
 [dependencies]
-hdds-codegen = { path = "../hdds-codegen", version = "1.5.0" }
+hdds-codegen = { path = "../hdds-codegen", version = "1.5.1" }
 socket2 = "0.5"
 crossbeam = "0.8"
 dashmap = "6"

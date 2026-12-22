@@ -21,7 +21,7 @@ export RMW_IMPLEMENTATION=rmw_hdds
 ros2 run demo_nodes_cpp talker
 ```
 
-That's it for basic applications. The sections below cover advanced configurations.
+These steps are enough to run the demo talker with `rmw_hdds`. The sections below cover configuration, QoS and mixed deployments.
 
 ## Configuration Migration
 
@@ -68,12 +68,16 @@ auto pub = node->create_publisher<std_msgs::msg::String>("topic", qos);
 
 ## Code Changes
 
-### No Code Changes Required
+### Standard ROS 2 Code
 
-`rmw_hdds` implements the standard RMW interface. Standard ROS2 code works without modification:
+`rmw_hdds` implements the standard RMW interface, and the RMW is chosen at run
+time by `RMW_IMPLEMENTATION`, so code that uses only the standard ROS 2 APIs
+needs no source change to select it. The gate runs unmodified `rclcpp` and
+`rclpy` nodes (talker, listener, service server and client) on Humble and
+Jazzy; your own application has no recorded result, so test it. Code like this
+names no middleware:
 
 ```cpp
-// This code works with both FastDDS and HDDS
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 
@@ -111,7 +115,7 @@ If you used FastDDS-specific APIs, remove them:
 
 ## Performance Validation
 
-A measured RMW comparison over ten rounds is published in [ROS 2 Performance](../performance.md).
+A measurement of the RMW layer over ten rounds is published in [ROS 2 Performance](../performance.md).
 Measure the migrated application under
 identical conditions before drawing a performance conclusion.
 
@@ -170,12 +174,22 @@ export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 
 For large systems, migrate incrementally:
 
-1. **Test environment**: Switch one node at a time
-2. **Verify communication**: HDDS speaks standard RTPS, so test it against your FastDDS nodes with your QoS
+1. **Test environment**: Run `rmw_hdds` nodes next to your FastDDS nodes
+2. **Verify communication**: test the pairing with your own QoS and message types (see below for what has been tested)
 3. **Performance test**: Measure latency and throughput
 4. **Production rollout**: Switch all nodes
 
 ### Mixed RMW Testing
+
+The cross-RMW gate runs `rmw_hdds` against `rmw_fastrtps_cpp`, each node in its
+own container, on Humble and Jazzy, in both directions. It covers a talker and
+a listener on `/chatter` and on a renamed topic, an `add_two_ints` server on
+either side, service requests and replies of 64 KiB, and one `rmw_hdds` server
+answering a `rmw_fastrtps_cpp` client. All of these passed. Your QoS settings,
+message types and the two-terminal setup below are not part of that gate.
+
+`ros2 node list` does not show a node that runs on the other middleware, on
+either side. `ros2 topic list` does show the remote topics.
 
 ```bash
 # Terminal 1: FastDDS publisher

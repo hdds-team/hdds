@@ -19,26 +19,11 @@
 
 #include "hdds.h"  // NOLINT(build/include_subdir)
 #include "rmw_hdds/ffi.h"
+#include "rmw_hdds/names.h"
 #include "rmw_hdds/types.h"
 #include "rmw_hdds/qos.h"
 
-static const rosidl_message_type_support_t *
-get_typesupport_handle(
-    const rosidl_message_type_support_t * type_support,
-    const char * identifier)
-{
-    if (type_support == NULL || identifier == NULL) {
-        return NULL;
-    }
-
-    const rosidl_message_type_support_t * handle =
-        get_message_typesupport_handle(type_support, identifier);
-    if (handle != NULL) {
-        return handle;
-    }
-
-    return NULL;
-}
+#include "typesupport_introspection.h"  // NOLINT(build/include_subdir)
 
 static rcutils_allocator_t
 select_allocator(const rcutils_allocator_t *allocator)
@@ -47,18 +32,6 @@ select_allocator(const rcutils_allocator_t *allocator)
         return *allocator;
     }
     return rcutils_get_default_allocator();
-}
-
-static const char *
-normalize_topic(const char * topic_name)
-{
-    if (topic_name == NULL) {
-        return NULL;
-    }
-    if (topic_name[0] == '/' && topic_name[1] != '\0') {
-        return topic_name + 1;
-    }
-    return topic_name;
 }
 
 static bool
@@ -322,97 +295,6 @@ rmw_hdds_free_message(
     allocator.deallocate(message, allocator.state);
 }
 
-// Extract the ROS2 type name from introspection type support
-// Returns format like "std_msgs/msg/Int32"
-static char *
-extract_type_name_from_introspection(
-    const rosidl_message_type_support_t * type_support,
-    rcutils_allocator_t allocator)
-{
-    if (type_support == NULL || type_support->data == NULL) {
-        return NULL;
-    }
-
-    const rosidl_typesupport_introspection_c__MessageMembers * members =
-        (const rosidl_typesupport_introspection_c__MessageMembers *)type_support->data;
-    if (members == NULL || members->message_name_ == NULL) {
-        return NULL;
-    }
-
-    const char * namespace_str = members->message_namespace_;
-    const char * name_str = members->message_name_;
-    size_t namespace_len = namespace_str != NULL ? strlen(namespace_str) : 0u;
-    size_t name_len = strlen(name_str);
-
-    // Format: "package/msg/TypeName"
-    // The namespace comes as "package__msg" (with double underscores)
-    size_t buffer_len = namespace_len + (namespace_len > 0u ? 1u : 0u) + name_len + 1u;
-    char * buffer = (char *)allocator.allocate(buffer_len, allocator.state);
-    if (buffer == NULL) {
-        return NULL;
-    }
-
-    size_t out_idx = 0u;
-    if (namespace_len > 0u) {
-        for (size_t idx = 0u; idx < namespace_len; ) {
-            if (namespace_str[idx] == '_' &&
-                (idx + 1u) < namespace_len &&
-                namespace_str[idx + 1u] == '_')
-            {
-                buffer[out_idx++] = '/';
-                idx += 2u;
-            } else {
-                buffer[out_idx++] = namespace_str[idx++];
-            }
-        }
-
-        if (out_idx == 0u || buffer[out_idx - 1u] != '/') {
-            buffer[out_idx++] = '/';
-        }
-    }
-
-    memcpy(buffer + out_idx, name_str, name_len);
-    out_idx += name_len;
-    buffer[out_idx] = '\0';
-
-    return buffer;
-}
-
-/// Try to extract the raw struct size from introspection type support.
-/// Returns 0 if introspection is unavailable.
-static size_t
-rmw_hdds_get_message_size_from_introspection(const rosidl_message_type_support_t * introspection_ts)
-{
-    if (introspection_ts == NULL) {
-        return 0u;
-    }
-    const rosidl_typesupport_introspection_c__MessageMembers * members =
-        (const rosidl_typesupport_introspection_c__MessageMembers *)introspection_ts->data;
-    if (members == NULL) {
-        return 0u;
-    }
-    return members->size_of_;
-}
-
-static rmw_hdds_codec_kind_t
-select_codec_for_topic(const char * topic_name)
-{
-    const char * normalized = normalize_topic(topic_name);
-    if (normalized == NULL) {
-        return RMW_HDDS_CODEC_NONE;
-    }
-    if (strcmp(normalized, "chatter") == 0) {
-        return RMW_HDDS_CODEC_STRING;
-    }
-    if (strcmp(normalized, "rosout") == 0) {
-        return RMW_HDDS_CODEC_LOG;
-    }
-    if (strcmp(normalized, "parameter_events") == 0) {
-        return RMW_HDDS_CODEC_PARAMETER_EVENT;
-    }
-    return RMW_HDDS_CODEC_NONE;
-}
-
 static rmw_ret_t
 map_hdds_error(rmw_hdds_error_t err)
 {
@@ -490,71 +372,73 @@ rmw_subscription_t * rmw_create_subscription(
     }
     memset(subscription, 0, sizeof(*subscription));
 
-    bool has_introspection = true;
     bool use_dynamic_types = false;
-    rmw_hdds_codec_kind_t codec_kind = RMW_HDDS_CODEC_NONE;
     char * type_name_extracted = NULL;
 
     const rosidl_message_type_support_t * introspection_ts =
-        get_typesupport_handle(type_support, rosidl_typesupport_introspection_c__identifier);
-    if (introspection_ts != NULL) {
-        // Extract type name for dynamic types support
-        type_name_extracted = extract_type_name_from_introspection(introspection_ts, allocator);
+        rmw_hdds_introspection_typesupport(type_support);
+    if (introspection_ts == NULL) {
+        allocator.deallocate(subscription, allocator.state);
+        RMW_SET_ERROR_MSG("subscription type support has no introspection layout");
+        return NULL;
+    }
+    if (rmw_hdds_is_cpp_introspection(introspection_ts) && !hdds_rmw_cpp_runtime_available()) {
+        allocator.deallocate(subscription, allocator.state);
+        RMW_SET_ERROR_MSG("C++ message types need the rmw_hdds C++ runtime");
+        return NULL;
+    }
 
-        rmw_hdds_error_t bind_status = rmw_hdds_context_bind_topic_type(
-            node_impl->context->native_ctx,
-            topic_name,
-            introspection_ts);
-        if (bind_status != RMW_HDDS_ERROR_OK) {
-            if (type_name_extracted != NULL) {
-                allocator.deallocate(type_name_extracted, allocator.state);
-            }
-            allocator.deallocate(subscription, allocator.state);
-            RMW_SET_ERROR_MSG("failed to bind topic type");
-            return NULL;
-        }
+    // Extract type name for dynamic types support
+    type_name_extracted = rmw_hdds_type_name_from_members(
+      (const rosidl_typesupport_introspection_c__MessageMembers *)introspection_ts->data, allocator);
 
+    rmw_hdds_name_status_t name_status = RMW_HDDS_NAME_OK;
+    char * dds_copy = rmw_hdds_alloc_dds_name(
+        RMW_HDDS_NAME_ROLE_TOPIC,
+        topic_name,
+        qos_profile->avoid_ros_namespace_conventions,
+        allocator.allocate,
+        allocator.state,
+        &name_status);
+    if (dds_copy == NULL) {
         if (type_name_extracted != NULL) {
-            use_dynamic_types = hdds_rmw_has_type_descriptor(type_name_extracted);
-            if (use_dynamic_types) {
-                RCUTILS_LOG_DEBUG_NAMED(
-                    "rmw_hdds",
-                    "Dynamic type descriptor available for '%s' on topic '%s'",
-                    type_name_extracted,
-                    topic_name);
-            }
+            allocator.deallocate(type_name_extracted, allocator.state);
         }
-    } else {
-        has_introspection = false;
-        introspection_ts = type_support;
-        if (rcutils_error_is_set()) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Clearing error state after missing introspection for subscription on '%s'",
-                topic_name);
-            rcutils_reset_error();
-        }
-        codec_kind = select_codec_for_topic(topic_name);
-        if (codec_kind == RMW_HDDS_CODEC_NONE) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Checking for dynamic type support for subscription '%s'",
-                topic_name);
-        } else if (strcmp(normalize_topic(topic_name), "parameter_events") != 0) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Using HDDS fast codec path for subscription '%s'",
-                topic_name);
-        }
-        if (codec_kind == RMW_HDDS_CODEC_NONE) {
-            RCUTILS_LOG_WARN_NAMED(
-                "rmw_hdds",
-                "Introspection type support unavailable for subscription '%s'; will try dynamic types if type is discovered",
-                topic_name);
+        allocator.deallocate(subscription, allocator.state);
+        if (name_status == RMW_HDDS_NAME_INVALID) {
+            RMW_SET_ERROR_MSG("invalid topic name: a ROS topic name must start with '/'");
         } else {
-            RCUTILS_LOG_WARN_NAMED(
+            RMW_SET_ERROR_MSG("failed to allocate DDS topic name");
+        }
+        return NULL;
+    }
+
+    HddsRosTypeHash bind_hash;
+    rmw_hdds_error_t bind_status = rmw_hdds_context_bind_topic_type_with_hash(
+        node_impl->context->native_ctx,
+        dds_copy,
+        introspection_ts,
+        rmw_hdds_type_hash_arg(introspection_ts, &bind_hash));
+    if (bind_status != RMW_HDDS_ERROR_OK) {
+        if (type_name_extracted != NULL) {
+            allocator.deallocate(type_name_extracted, allocator.state);
+        }
+        allocator.deallocate(dds_copy, allocator.state);
+        allocator.deallocate(subscription, allocator.state);
+        RMW_SET_ERROR_MSG("failed to bind topic type");
+        return NULL;
+    }
+
+    if (type_name_extracted != NULL) {
+        // The dynamic decoder writes the C layout of a message. A C++ message has a
+        // different layout, so it is never decoded that way (see rmw_take).
+        use_dynamic_types = !rmw_hdds_is_cpp_introspection(introspection_ts) &&
+          hdds_rmw_has_type_descriptor(type_name_extracted);
+        if (use_dynamic_types) {
+            RCUTILS_LOG_DEBUG_NAMED(
                 "rmw_hdds",
-                "Introspection type support unavailable for subscription '%s'; metadata-dependent features disabled",
+                "Dynamic type descriptor available for '%s' on topic '%s'",
+                type_name_extracted,
                 topic_name);
         }
     }
@@ -565,6 +449,7 @@ rmw_subscription_t * rmw_create_subscription(
         if (type_name_extracted != NULL) {
             allocator.deallocate(type_name_extracted, allocator.state);
         }
+        allocator.deallocate(dds_copy, allocator.state);
         allocator.deallocate(subscription, allocator.state);
         RMW_SET_ERROR_MSG("failed to allocate subscription impl");
         return NULL;
@@ -578,6 +463,7 @@ rmw_subscription_t * rmw_create_subscription(
         if (type_name_extracted != NULL) {
             allocator.deallocate(type_name_extracted, allocator.state);
         }
+        allocator.deallocate(dds_copy, allocator.state);
         allocator.deallocate(subscription, allocator.state);
         RMW_SET_ERROR_MSG("failed to duplicate topic name");
         return NULL;
@@ -589,14 +475,14 @@ rmw_subscription_t * rmw_create_subscription(
     if (hdds_qos != NULL) {
         reader_status = rmw_hdds_context_create_reader_with_qos(
             node_impl->context->native_ctx,
-            topic_name,
+            dds_copy,
             hdds_qos,
             &reader_ptr);
         rmw_hdds_qos_destroy(hdds_qos);
     } else {
         reader_status = rmw_hdds_context_create_reader(
             node_impl->context->native_ctx,
-            topic_name,
+            dds_copy,
             &reader_ptr);
     }
     if (reader_status != RMW_HDDS_ERROR_OK || reader_ptr == NULL) {
@@ -605,6 +491,7 @@ rmw_subscription_t * rmw_create_subscription(
         if (type_name_extracted != NULL) {
             allocator.deallocate(type_name_extracted, allocator.state);
         }
+        allocator.deallocate(dds_copy, allocator.state);
         allocator.deallocate(subscription, allocator.state);
         RMW_SET_ERROR_MSG("failed to create HDDS reader");
         return NULL;
@@ -622,6 +509,7 @@ rmw_subscription_t * rmw_create_subscription(
         if (type_name_extracted != NULL) {
             allocator.deallocate(type_name_extracted, allocator.state);
         }
+        allocator.deallocate(dds_copy, allocator.state);
         allocator.deallocate(subscription, allocator.state);
         RMW_SET_ERROR_MSG("failed to attach reader to waitset");
         return NULL;
@@ -635,47 +523,17 @@ rmw_subscription_t * rmw_create_subscription(
     impl->context = node_impl->context;
     impl->condition_key = condition_key;
     impl->topic_name = topic_copy;
+    impl->dds_topic_name = dds_copy;
     impl->type_name = type_name_extracted;  // Already allocated, ownership transferred
     impl->type_support = introspection_ts;
     impl->qos_profile = *qos_profile;
-    impl->has_introspection = has_introspection;
     impl->use_dynamic_types = use_dynamic_types;
     impl->registered_in_graph = false;
-    impl->codec_kind = codec_kind;
-    if (has_introspection) {
-        impl->raw_message_size = rmw_hdds_get_message_size_from_introspection(introspection_ts);
-    } else {
-        impl->raw_message_size = 0u;
-        if (type_support != NULL && type_support->func != NULL) {
-            const rosidl_message_type_support_t * retry_ts =
-                type_support->func(type_support, rosidl_typesupport_introspection_c__identifier);
-            if (rcutils_error_is_set()) { rcutils_reset_error(); }
-            if (retry_ts != NULL) {
-                impl->raw_message_size = rmw_hdds_get_message_size_from_introspection(retry_ts);
-                if (impl->raw_message_size > 0) {
-                    impl->type_support = retry_ts;
-                    impl->has_introspection = true;
-                }
-            }
-            if (impl->raw_message_size == 0u) {
-                static const char * const cpp_introspection_id =
-                    "rosidl_typesupport_introspection_cpp";
-                retry_ts = type_support->func(type_support, cpp_introspection_id);
-                if (rcutils_error_is_set()) { rcutils_reset_error(); }
-                if (retry_ts != NULL) {
-                    impl->raw_message_size = rmw_hdds_get_message_size_from_introspection(retry_ts);
-                }
-            }
-        }
-    }
 
     RCUTILS_LOG_INFO_NAMED(
         "rmw_hdds",
-        "SUB-CREATE topic='%s' has_introspection=%d codec=%u raw_msg_size=%zu dynamic=%d",
+        "SUB-CREATE topic='%s' dynamic=%d",
         topic_name,
-        (int)impl->has_introspection,
-        (unsigned)impl->codec_kind,
-        impl->raw_message_size,
         (int)impl->use_dynamic_types);
 
     rmw_hdds_node_impl_t * node_impl_mut = (rmw_hdds_node_impl_t *)node_impl;
@@ -687,6 +545,7 @@ rmw_subscription_t * rmw_create_subscription(
     if (track_status != RMW_RET_OK) {
         rmw_hdds_context_detach_reader(node_impl->context->native_ctx, impl->reader);
         rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, impl->reader);
+        allocator.deallocate(impl->dds_topic_name, allocator.state);
         allocator.deallocate(impl->topic_name, allocator.state);
         if (impl->type_name != NULL) {
             allocator.deallocate(impl->type_name, allocator.state);
@@ -701,12 +560,14 @@ rmw_subscription_t * rmw_create_subscription(
         uint8_t endpoint_gid[RMW_GID_STORAGE_SIZE];
         rmw_hdds_gid_from_ptr(endpoint_gid, impl->reader, node_impl->context->native_ctx);
         rmw_hdds_qos_profile_t endpoint_qos = rmw_hdds_qos_profile_from_rmw(&impl->qos_profile);
-        rmw_hdds_error_t endpoint_status = rmw_hdds_context_register_subscription_endpoint(
+        HddsRosTypeHash endpoint_hash;
+        rmw_hdds_error_t endpoint_status = rmw_hdds_context_register_subscription_endpoint_with_hash(
             node_impl->context->native_ctx,
             node_impl->name,
             node_impl->namespace_,
-            impl->topic_name,
+            impl->dds_topic_name,
             impl->type_support,
+            rmw_hdds_type_hash_arg(impl->type_support, &endpoint_hash),
             endpoint_gid,
             &endpoint_qos);
         if (endpoint_status != RMW_HDDS_ERROR_OK) {
@@ -716,6 +577,7 @@ rmw_subscription_t * rmw_create_subscription(
                 impl->type_support);
             rmw_hdds_context_detach_reader(node_impl->context->native_ctx, impl->reader);
             rmw_hdds_context_destroy_reader(node_impl->context->native_ctx, impl->reader);
+            allocator.deallocate(impl->dds_topic_name, allocator.state);
             allocator.deallocate(impl->topic_name, allocator.state);
             if (impl->type_name != NULL) {
                 allocator.deallocate(impl->type_name, allocator.state);
@@ -774,7 +636,7 @@ rmw_ret_t rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subsc
             node_impl->context->native_ctx,
             node_impl->name,
             node_impl->namespace_,
-            impl->topic_name,
+            impl->dds_topic_name,
             endpoint_gid);
         impl->registered_in_graph = false;
     }
@@ -813,6 +675,10 @@ rmw_ret_t rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subsc
     if (impl->topic_name != NULL) {
         allocator.deallocate(impl->topic_name, allocator.state);
         impl->topic_name = NULL;
+    }
+    if (impl->dds_topic_name != NULL) {
+        allocator.deallocate(impl->dds_topic_name, allocator.state);
+        impl->dds_topic_name = NULL;
     }
 
     if (impl->type_name != NULL) {
@@ -865,58 +731,6 @@ rmw_ret_t rmw_take(
         return RMW_RET_ERROR;
     }
 
-    // SHM fast path: try to read from shared memory first (inter-process same machine).
-    //
-    // The contract is one message of exactly raw_message_size bytes. The take
-    // uses a buffer of that size and never grows it. A message of another size
-    // is out of contract: a longer one is skipped without a copy (the ring must
-    // not stall on it), a shorter one is consumed by the take, and both are
-    // counted in shm_size_mismatches. Either way the sample comes from RTPS.
-    if (impl->context != NULL && impl->context->native_ctx != NULL
-        && impl->topic_name != NULL && impl->raw_message_size > 0)
-    {
-        size_t shm_len = 0;
-        size_t shm_buf_size = impl->raw_message_size;
-        uint8_t shm_stack_buf[4096];
-        uint8_t * shm_buf = shm_buf_size <= sizeof(shm_stack_buf) ? shm_stack_buf : NULL;
-        rcutils_allocator_t shm_alloc = rcutils_get_default_allocator();
-        if (shm_buf == NULL) {
-            shm_buf = (uint8_t *)shm_alloc.allocate(shm_buf_size, shm_alloc.state);
-        }
-        if (shm_buf != NULL) {
-            rmw_hdds_error_t shm_status = rmw_hdds_context_shm_try_take(
-                impl->context->native_ctx,
-                impl->topic_name,
-                shm_buf,
-                shm_buf_size,
-                &shm_len);
-            if (shm_status == RMW_HDDS_ERROR_OUT_OF_MEMORY) {
-                // Longer than raw_message_size: consume it without a copy.
-                size_t oversize_len = 0;
-                if (rmw_hdds_context_shm_skip_oversize(
-                        impl->context->native_ctx, impl->topic_name, shm_buf_size,
-                        &oversize_len) == RMW_HDDS_ERROR_OK)
-                {
-                    impl->shm_size_mismatches++;
-                }
-            } else if (shm_status == RMW_HDDS_ERROR_OK && shm_len != impl->raw_message_size) {
-                // Shorter than raw_message_size: the take consumed it.
-                impl->shm_size_mismatches++;
-            }
-            if (shm_status == RMW_HDDS_ERROR_OK && shm_len == impl->raw_message_size) {
-                memcpy(ros_message, shm_buf, shm_len);
-                if (shm_buf != shm_stack_buf) {
-                    shm_alloc.deallocate(shm_buf, shm_alloc.state);
-                }
-                *taken = true;
-                return RMW_RET_OK;
-            }
-            if (shm_buf != shm_stack_buf) {
-                shm_alloc.deallocate(shm_buf, shm_alloc.state);
-            }
-        }
-    }
-
     // RTPS path (network + intra-process fallback)
     rcutils_allocator_t allocator = rcutils_get_default_allocator();
     size_t buffer_capacity = 1024u;
@@ -948,29 +762,6 @@ rmw_ret_t rmw_take(
         }
 
         if (take_status == NOT_FOUND) {
-            if (!impl->has_introspection && impl->codec_kind == RMW_HDDS_CODEC_STRING) {
-                bool fallback_taken = false;
-                rmw_hdds_error_t fb_status = rmw_hdds_fallback_try_dequeue_string_fast(
-                    impl->topic_name,
-                    ros_message,
-                    &fallback_taken);
-                if (fb_status == RMW_HDDS_ERROR_OK && fallback_taken) {
-                    RCUTILS_LOG_DEBUG_NAMED(
-                        "rmw_hdds",
-                        "fallback dequeue succeeded for topic '%s'",
-                        impl->topic_name != NULL ? impl->topic_name : "<unknown>");
-                    allocator.deallocate(buffer, allocator.state);
-                    *taken = true;
-                    return RMW_RET_OK;
-                }
-                if (fb_status != RMW_HDDS_ERROR_OK && fb_status != RMW_HDDS_ERROR_NOT_FOUND) {
-                    RCUTILS_LOG_DEBUG_NAMED(
-                        "rmw_hdds",
-                        "string fallback dequeue failed for topic '%s' (status=%d)",
-                        impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                        (int)fb_status);
-                }
-            }
             allocator.deallocate(buffer, allocator.state);
             if (taken != NULL) {
                 *taken = false;
@@ -1015,67 +806,18 @@ rmw_ret_t rmw_take(
 
     HddsError deserialize_status = OK;
 
-    // Priority: when publisher used raw memcpy (no introspection), the received
-    // payload is the raw struct bytes (CDR2-unwrapped by hdds_reader_take).
-    // If data_len matches raw_message_size exactly, skip all other decode paths.
-    if (!impl->has_introspection && impl->codec_kind == RMW_HDDS_CODEC_NONE
-        && impl->raw_message_size > 0 && data_len == impl->raw_message_size)
+    // Every message is walked from its CDR body. The handle is the introspection
+    // type support stored at creation (C or C++).
+    deserialize_status = hdds_rmw_deserialize_ros_message(
+        impl->type_support, buffer, data_len, ros_message);
+    // The dynamic decoder writes the C layout of a message: it never runs for a C++
+    // message, whose members it would write into std::string and std::vector storage.
+    if (deserialize_status != OK && impl->use_dynamic_types && impl->type_name != NULL &&
+        !rmw_hdds_is_cpp_introspection(impl->type_support))
     {
-        memcpy(ros_message, buffer, impl->raw_message_size);
-        deserialize_status = OK;
-    } else if (impl->has_introspection) {
-        deserialize_status = hdds_rmw_deserialize_ros_message(
-            impl->type_support,
-            buffer,
-            data_len,
-            ros_message);
-        if (deserialize_status != OK && impl->use_dynamic_types && impl->type_name != NULL) {
-            RCUTILS_LOG_DEBUG_NAMED(
-                "rmw_hdds",
-                "Introspection decode failed, attempting dynamic decode for topic '%s' type '%s'",
-                impl->topic_name != NULL ? impl->topic_name : "<unknown>",
-                impl->type_name);
-            rmw_hdds_error_t dyn_status = rmw_hdds_error_from_hdds(hdds_rmw_deserialize_dynamic(
-                impl->type_name,
-                buffer,
-                data_len,
-                ros_message));
-            if (dyn_status == RMW_HDDS_ERROR_OK) {
-                deserialize_status = OK;
-            }
-        }
-    } else if (impl->codec_kind != RMW_HDDS_CODEC_NONE) {
-        if (impl->codec_kind == RMW_HDDS_CODEC_PARAMETER_EVENT) {
-            deserialize_status = hdds_error_from_rmw_hdds(rmw_hdds_deserialize_parameter_event_fast(
-                buffer,
-                data_len,
-                ros_message));
-        } else if (impl->codec_kind == RMW_HDDS_CODEC_STRING) {
-            deserialize_status = hdds_error_from_rmw_hdds(rmw_hdds_deserialize_string_fast(
-                buffer,
-                data_len,
-                ros_message));
-        } else if (impl->codec_kind == RMW_HDDS_CODEC_LOG) {
-#ifdef HDDS_HAVE_ROSLOG_FAST
-            deserialize_status = hdds_error_from_rmw_hdds(rmw_hdds_deserialize_log_fast(
-                buffer,
-                data_len,
-                ros_message));
-#else
-            deserialize_status = OK; // drop silently if fast codec not present
-#endif
-        } else {
-            deserialize_status = hdds_rmw_deserialize_with_codec(
-                (uint8_t)impl->codec_kind,
-                buffer,
-                data_len,
-                ros_message);
-        }
-    } else if (impl->use_dynamic_types && impl->type_name != NULL) {
-        // Try dynamic type deserialization using pre-computed TypeDescriptor
         RCUTILS_LOG_DEBUG_NAMED(
             "rmw_hdds",
-            "Using dynamic type deserialization for topic '%s' type '%s'",
+            "Introspection decode failed, attempting dynamic decode for topic '%s' type '%s'",
             impl->topic_name != NULL ? impl->topic_name : "<unknown>",
             impl->type_name);
         rmw_hdds_error_t dyn_status = rmw_hdds_error_from_hdds(hdds_rmw_deserialize_dynamic(
@@ -1083,33 +825,8 @@ rmw_ret_t rmw_take(
             buffer,
             data_len,
             ros_message));
-        if (dyn_status != RMW_HDDS_ERROR_OK) {
-            deserialize_status = OPERATION_FAILED;
-        }
-    } else {
-        // No introspection, no codec, no dynamic types: try raw memcpy fallback.
-        // The publisher sent raw struct bytes; copy them back into ros_message.
-        if (impl->raw_message_size > 0 && data_len >= impl->raw_message_size) {
-            memcpy(ros_message, buffer, impl->raw_message_size);
+        if (dyn_status == RMW_HDDS_ERROR_OK) {
             deserialize_status = OK;
-        } else {
-            // Try introspection deserialize anyway (type support may have resolved)
-            deserialize_status = hdds_rmw_deserialize_ros_message(
-                impl->type_support,
-                buffer,
-                data_len,
-                ros_message);
-            if (deserialize_status != OK) {
-                allocator.deallocate(buffer, allocator.state);
-                const char * topic_name = impl->topic_name != NULL ? impl->topic_name : "<unknown>";
-                RCUTILS_LOG_DEBUG_NAMED(
-                    "rmw_hdds",
-                    "Dropping sample on topic '%s': no codec, no introspection, msg_size=%zu data_len=%zu",
-                    topic_name,
-                    impl->raw_message_size,
-                    data_len);
-                return RMW_RET_OK;
-            }
         }
     }
 
@@ -1118,7 +835,7 @@ rmw_ret_t rmw_take(
     if (deserialize_status != OK) {
         RCUTILS_LOG_DEBUG_NAMED(
             "rmw_hdds",
-            "fast codec deserialization failed for topic '%s' (status=%d)",
+            "deserialization failed for topic '%s' (status=%d)",
             impl->topic_name != NULL ? impl->topic_name : "<unknown>",
             (int)deserialize_status);
         switch (deserialize_status) {
@@ -1235,7 +952,7 @@ rmw_ret_t rmw_take_serialized_message(
     // An empty sample is delivered as a message of the encapsulation header
     // alone; there is nothing for a content filter to evaluate.
     if (data_len > 0 && impl->content_filter.enabled) {
-        if (!impl->has_introspection || impl->type_support == NULL ||
+        if (impl->type_support == NULL ||
             impl->type_support->data == NULL)
         {
             allocator.deallocate(buffer, allocator.state);
@@ -1252,11 +969,11 @@ rmw_ret_t rmw_take_serialized_message(
             return RMW_RET_BAD_ALLOC;
         }
 
-        HddsError deserialize_status = hdds_rmw_deserialize_ros_message(
-            impl->type_support,
-            buffer,
-            data_len,
-            tmp_msg);
+        const rosidl_message_type_support_t * walker_ts =
+            rmw_hdds_introspection_typesupport(impl->type_support);
+        HddsError deserialize_status = (walker_ts != NULL) ?
+            hdds_rmw_deserialize_ros_message(walker_ts, buffer, data_len, tmp_msg) :
+            HDDS_INVALID_ARGUMENT;
         if (deserialize_status != OK) {
             rmw_hdds_free_message(tmp_msg, members, allocator);
             allocator.deallocate(buffer, allocator.state);
@@ -1344,13 +1061,13 @@ rmw_ret_t rmw_subscription_count_matched_publishers(
     const rmw_hdds_subscription_impl_t * impl =
         (const rmw_hdds_subscription_impl_t *)subscription->data;
     if (impl == NULL || impl->context == NULL || impl->context->native_ctx == NULL ||
-        impl->topic_name == NULL) {
+        impl->dds_topic_name == NULL) {
         RMW_SET_ERROR_MSG("subscription implementation is invalid");
         return RMW_RET_ERROR;
     }
 
     hdds_topic_match_ctx_t ctx = {
-        .topic_name = impl->topic_name,
+        .topic_name = impl->dds_topic_name,
         .count = 0u,
         .matched = false,
     };

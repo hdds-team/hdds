@@ -1,6 +1,5 @@
 [package]
 name = "hdds-influx-sink"
-publish = false
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
@@ -30,5 +29,5 @@ serde_yaml = "0.9"
 log = "0.4"
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = { version = "0.26", optional = true }
-hdds = { version = "1.5.0", path = "../hdds", optional = true, features = ["json"] }
+hdds = { version = "1.5.1", path = "../hdds", optional = true, features = ["json"] }
 clap = { version = "4", optional = true, features = ["derive"] }

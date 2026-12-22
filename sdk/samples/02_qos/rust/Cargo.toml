@@ -2,6 +2,7 @@
 name = "hdds-samples-qos"
 version.workspace = true
 edition = "2021"
+publish = false
 description = "HDDS SDK QoS policy behavior samples"
 license.workspace = true
 repository.workspace = true
@@ -10,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-hdds = { version = "1.5.0", path = "../../../../crates/hdds" }
+hdds = { version = "1.5.1", path = "../../../../crates/hdds" }
 
 [[bin]]
 name = "reliable_delivery"

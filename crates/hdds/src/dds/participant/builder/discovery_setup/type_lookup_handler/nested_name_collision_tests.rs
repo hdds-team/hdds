@@ -82,9 +82,13 @@ fn driver_store(types: &[Arc<TypeDescriptor>]) -> HashMap<EquivalenceHash, Compl
     nested
 }
 
-fn participant_with_registry() -> Arc<Participant> {
+/// The lease is RETURNED with the participant, not dropped here: intra-process
+/// matching is by domain, so releasing it while the participant lives would
+/// let a concurrent test lease the same domain and see these endpoints.
+fn participant_with_registry() -> (crate::test_support::domains::DomainLease, Arc<Participant>) {
+    let domain = crate::test_support::domains::unique_domain();
     let mut participant = Participant::builder("nested_name_collision")
-        .domain_id(228)
+        .domain_id(domain.id())
         .with_transport(crate::TransportMode::IntraProcess)
         .build()
         .unwrap();
@@ -99,7 +103,7 @@ fn participant_with_registry() -> Arc<Participant> {
         ),
     );
     Arc::get_mut(&mut participant).unwrap().match_registry = Some(registry);
-    participant
+    (domain, participant)
 }
 
 /// The single Complete hash referenced by `object`'s first member, through
@@ -215,7 +219,7 @@ fn structurally_identical_nested_types_keep_their_own_complete_identity() {
         // Fresh maps and participants: each HashMap draws its own hasher
         // seed, so every round iterates in its own order.
         for _round in 0..6 {
-            let participant = participant_with_registry();
+            let (_domain, participant) = participant_with_registry();
             participant.register_nested_type_objects(driver_store(order));
 
             let info = announce_and_serve(&participant, &topic_complete);

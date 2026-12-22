@@ -18,59 +18,9 @@
 #include <rosidl_typesupport_introspection_c/message_introspection.h>
 
 #include "rmw_hdds/ffi.h"
+#include "rmw_hdds/names.h"
 #include "rmw_hdds/types.h"
-
-static char *
-hdds_duplicate_type_name(
-  const rosidl_message_type_support_t * type_support,
-  rcutils_allocator_t allocator)
-{
-  if (type_support == NULL || type_support->data == NULL) {
-    return NULL;
-  }
-
-  const rosidl_typesupport_introspection_c__MessageMembers * members =
-    (const rosidl_typesupport_introspection_c__MessageMembers *)type_support->data;
-  if (members == NULL || members->message_name_ == NULL) {
-    return NULL;
-  }
-
-  const char * namespace_str = members->message_namespace_;
-  const char * name_str = members->message_name_;
-  size_t namespace_len = namespace_str != NULL ? strlen(namespace_str) : 0u;
-  size_t name_len = strlen(name_str);
-
-  size_t buffer_len = namespace_len + (namespace_len > 0u ? 1u : 0u) + name_len + 1u;
-  char * buffer = (char *)allocator.allocate(buffer_len, allocator.state);
-  if (buffer == NULL) {
-    return NULL;
-  }
-
-  size_t out_idx = 0u;
-  if (namespace_len > 0u) {
-    for (size_t idx = 0u; idx < namespace_len; ) {
-      if (namespace_str[idx] == '_' &&
-        (idx + 1u) < namespace_len &&
-        namespace_str[idx + 1u] == '_')
-      {
-        buffer[out_idx++] = '/';
-        idx += 2u;
-      } else {
-        buffer[out_idx++] = namespace_str[idx++];
-      }
-    }
-
-    if (out_idx == 0u || buffer[out_idx - 1u] != '/') {
-      buffer[out_idx++] = '/';
-    }
-  }
-
-  memcpy(buffer + out_idx, name_str, name_len);
-  out_idx += name_len;
-  buffer[out_idx] = '\0';
-
-  return buffer;
-}
+#include "typesupport_introspection.h"  // NOLINT(build/include_subdir)
 
 static void safe_names_and_types_fini(rmw_names_and_types_t * names_and_types)
 {
@@ -138,7 +88,11 @@ hdds_fill_names_and_types(
       return rmw_convert_rcutils_ret_to_rmw_ret(rcutils_ret);
     }
 
-    char * type_copy = hdds_duplicate_type_name(entry->type_support, allocator);
+    const rosidl_typesupport_introspection_c__MessageMembers * type_members =
+      entry->type_support != NULL ?
+      (const rosidl_typesupport_introspection_c__MessageMembers *)entry->type_support->data :
+      NULL;
+    char * type_copy = rmw_hdds_type_name_from_members(type_members, allocator);
     if (type_copy == NULL) {
       safe_names_and_types_fini(topic_names_and_types);
       return RMW_RET_BAD_ALLOC;
@@ -253,9 +207,24 @@ rmw_node_t* rmw_create_node(
         RMW_SET_ERROR_MSG("failed to allocate graph guard wrapper");
         return NULL;
     }
+    rmw_hdds_guard_condition_impl_t* graph_impl =
+        (rmw_hdds_guard_condition_impl_t*)allocator.allocate(
+            sizeof(rmw_hdds_guard_condition_impl_t), allocator.state);
+    if (graph_impl == NULL) {
+        allocator.deallocate(graph_guard, allocator.state);
+        rmw_hdds_guard_condition_release(guard_ptr);
+        allocator.deallocate(namespace_copy, allocator.state);
+        allocator.deallocate(name_copy, allocator.state);
+        allocator.deallocate(impl, allocator.state);
+        allocator.deallocate(node, allocator.state);
+        RMW_SET_ERROR_MSG("failed to allocate graph guard impl");
+        return NULL;
+    }
+    graph_impl->magic = RMW_HDDS_GUARD_MAGIC;
+    graph_impl->handle = guard_ptr;
     memset(graph_guard, 0, sizeof(rmw_guard_condition_t));
     graph_guard->implementation_identifier = rmw_get_implementation_identifier();
-    graph_guard->data = (void*)guard_ptr;
+    graph_guard->data = graph_impl;
     graph_guard->context = context;
 
     impl->context = ctx_impl;
@@ -373,9 +342,42 @@ const rmw_guard_condition_t* rmw_node_get_graph_guard_condition(const rmw_node_t
     return impl->rmw_guard;
 }
 
+// A topic list shows the ROS view of the DDS graph: only names that carry the
+// ROS topic prefix are listed, under their ROS name. With no_demangle set every
+// name is listed as the DDS name. The count and fill callbacks both go through
+// this predicate, so the two passes of a query always agree.
+static bool
+hdds_topic_is_listed(const char * dds_name, bool no_demangle)
+{
+  if (no_demangle) {
+    return true;
+  }
+  rmw_hdds_name_role_t role = RMW_HDDS_NAME_ROLE_TOPIC;
+  size_t needed = 0;
+  rmw_hdds_name_status_t status = rmw_hdds_ros_name_from_dds(dds_name, &role, NULL, 0, &needed);
+  return status == RMW_HDDS_NAME_TOO_LONG && role == RMW_HDDS_NAME_ROLE_TOPIC;
+}
+
+// Returns the name to report for a listed DDS topic, allocated with the given
+// allocator: a copy of the DDS name with no_demangle, the ROS name otherwise.
+static char *
+hdds_listed_topic_name(
+  const char * dds_name,
+  bool no_demangle,
+  const rcutils_allocator_t * allocator)
+{
+  if (no_demangle) {
+    return rcutils_strdup(dds_name, *allocator);
+  }
+  rmw_hdds_name_status_t status = RMW_HDDS_NAME_OK;
+  return rmw_hdds_alloc_ros_name(
+    dds_name, NULL, allocator->allocate, allocator->state, &status);
+}
+
 typedef struct
 {
   size_t count;
+  bool no_demangle;
 } hdds_topic_count_ctx_t;
 
 static void
@@ -386,12 +388,13 @@ hdds_topic_count_cb(
   uint32_t reader_count,
   void * user_data)
 {
-  (void)topic_name;
   (void)type_name;
   (void)writer_count;
   (void)reader_count;
   hdds_topic_count_ctx_t * ctx = (hdds_topic_count_ctx_t *)user_data;
-  ctx->count++;
+  if (hdds_topic_is_listed(topic_name, ctx->no_demangle)) {
+    ctx->count++;
+  }
 }
 
 typedef struct
@@ -400,6 +403,7 @@ typedef struct
   rmw_names_and_types_t * names_and_types;
   size_t index;
   rmw_ret_t status;
+  bool no_demangle;
 } hdds_topic_fill_ctx_t;
 
 static void
@@ -417,12 +421,16 @@ hdds_topic_fill_cb(
     return;
   }
 
+  if (!hdds_topic_is_listed(topic_name, ctx->no_demangle)) {
+    return;
+  }
+
   if (ctx->index >= ctx->names_and_types->names.size) {
     ctx->status = RMW_RET_ERROR;
     return;
   }
 
-  char * name_copy = rcutils_strdup(topic_name, ctx->allocator);
+  char * name_copy = hdds_listed_topic_name(topic_name, ctx->no_demangle, &ctx->allocator);
   if (name_copy == NULL) {
     ctx->status = RMW_RET_BAD_ALLOC;
     return;
@@ -502,6 +510,7 @@ typedef struct
   rmw_names_and_types_t * names_and_types;
   size_t index;
   rmw_ret_t status;
+  bool no_demangle;
 } hdds_endpoint_fill_ctx_t;
 
 static void
@@ -519,12 +528,16 @@ hdds_endpoint_fill_cb(
     return;
   }
 
+  if (!hdds_topic_is_listed(topic_name, ctx->no_demangle)) {
+    return;
+  }
+
   if (ctx->index >= ctx->names_and_types->names.size) {
     ctx->status = RMW_RET_ERROR;
     return;
   }
 
-  char * topic_copy = rcutils_strdup(topic_name, ctx->allocator);
+  char * topic_copy = hdds_listed_topic_name(topic_name, ctx->no_demangle, &ctx->allocator);
   if (topic_copy == NULL) {
     ctx->status = RMW_RET_BAD_ALLOC;
     return;
@@ -558,8 +571,6 @@ rmw_ret_t rmw_get_topic_names_and_types(
     bool no_demangle,
     rmw_names_and_types_t * topic_names_and_types)
 {
-    RCUTILS_UNUSED(no_demangle);
-
     RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
     RMW_CHECK_ARGUMENT_FOR_NULL(topic_names_and_types, RMW_RET_INVALID_ARGUMENT);
 
@@ -589,6 +600,7 @@ rmw_ret_t rmw_get_topic_names_and_types(
     const size_t max_attempts = 3;
     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
         hdds_topic_count_ctx_t count_ctx = {0};
+        count_ctx.no_demangle = no_demangle;
         uint64_t version_before = 0;
         rmw_hdds_error_t err = rmw_hdds_context_for_each_topic(
             impl->context->native_ctx,
@@ -612,6 +624,7 @@ rmw_ret_t rmw_get_topic_names_and_types(
             .names_and_types = topic_names_and_types,
             .index = 0,
             .status = RMW_RET_OK,
+            .no_demangle = no_demangle,
         };
 
         uint64_t version_after = 0;
@@ -650,8 +663,6 @@ rmw_ret_t rmw_get_subscriber_names_and_types_by_node(
     bool no_demangle,
     rmw_names_and_types_t * topic_names_and_types)
 {
-    RCUTILS_UNUSED(no_demangle);
-
     RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
     RMW_CHECK_ARGUMENT_FOR_NULL(node_name, RMW_RET_INVALID_ARGUMENT);
     RMW_CHECK_ARGUMENT_FOR_NULL(node_namespace, RMW_RET_INVALID_ARGUMENT);
@@ -716,6 +727,7 @@ rmw_ret_t rmw_get_subscriber_names_and_types_by_node(
         .names_and_types = topic_names_and_types,
         .index = 0,
         .status = RMW_RET_OK,
+        .no_demangle = no_demangle,
     };
 
     list_status = rmw_hdds_context_for_each_subscription_endpoint(
@@ -750,8 +762,6 @@ rmw_ret_t rmw_get_publisher_names_and_types_by_node(
     bool no_demangle,
     rmw_names_and_types_t * topic_names_and_types)
 {
-    RCUTILS_UNUSED(no_demangle);
-
     RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
     RMW_CHECK_ARGUMENT_FOR_NULL(node_name, RMW_RET_INVALID_ARGUMENT);
     RMW_CHECK_ARGUMENT_FOR_NULL(node_namespace, RMW_RET_INVALID_ARGUMENT);
@@ -816,6 +826,7 @@ rmw_ret_t rmw_get_publisher_names_and_types_by_node(
         .names_and_types = topic_names_and_types,
         .index = 0,
         .status = RMW_RET_OK,
+        .no_demangle = no_demangle,
     };
 
     list_status = rmw_hdds_context_for_each_publisher_endpoint(

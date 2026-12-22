@@ -902,7 +902,7 @@ mod tests {
         ENTITY_KIND_USER_READER_NO_KEY, ENTITY_KIND_USER_READER_WITH_KEY,
         ENTITY_KIND_USER_WRITER_NO_KEY, ENTITY_KIND_USER_WRITER_WITH_KEY,
     };
-    use crate::dds::{Participant, QoS, TransportMode};
+    use crate::dds::{Participant, QoS, TransportMode, DDS};
     use crate::protocol::discovery::SedpData;
     use crate::test_support::domains::unique_domain;
     use crate::xtypes::{
@@ -1278,6 +1278,106 @@ mod tests {
             kind_of("captured_kind_untyped_r"),
             ENTITY_KIND_USER_READER_NO_KEY
         );
+    }
+
+    /// A keyed test type: `has_key()` is true, as for `KeyedBytePayload` in
+    /// hdds-c. Its key is constant: these tests only build and announce it.
+    #[derive(Debug, Clone, PartialEq, crate::DDS)]
+    struct KeyedWire {
+        value: i64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct KeyedSample {
+        value: i64,
+    }
+
+    impl DDS for KeyedSample {
+        fn type_descriptor() -> &'static crate::core::types::TypeDescriptor {
+            KeyedWire::type_descriptor()
+        }
+
+        fn encode(
+            &self,
+            buf: &mut [u8],
+            version: crate::dds::CdrVersion,
+        ) -> crate::dds::Result<usize> {
+            KeyedWire { value: self.value }.encode(buf, version)
+        }
+
+        fn decode(buf: &[u8], version: crate::dds::CdrVersion) -> crate::dds::Result<Self> {
+            let wire = KeyedWire::decode(buf, version)?;
+            Ok(Self { value: wire.value })
+        }
+
+        fn compute_key(&self) -> [u8; 16] {
+            [0u8; 16]
+        }
+
+        fn has_key() -> bool {
+            true
+        }
+    }
+
+    /// a reader of a keyed type announces WITH_KEY through
+    /// `has_key()`, with no TypeObject supplied (the keyed C reader's case).
+    #[test]
+    fn keyed_type_reader_announces_with_key_without_a_type_object() {
+        let domain = unique_domain();
+        let p = test_participant("announce_keyed_type_r", domain.id());
+        let qos = QoS::best_effort();
+
+        let reservation = p.reserve_reader_endpoint::<KeyedSample>(
+            "announce_keyed_type",
+            Some("KeyedSample"),
+            None,
+            false,
+        );
+        let _held = p
+            .announce_reserved_reader("announce_keyed_type", &qos, reservation)
+            .expect("announce keyed reader");
+
+        let guard = p
+            .sedp_announcements
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let kind = guard
+            .alive()
+            .find(|(sd, _)| sd.topic_name == "announce_keyed_type")
+            .map(|(sd, _)| sd.endpoint_guid.as_bytes()[15])
+            .expect("announced reader present in SEDP cache");
+        assert_eq!(kind, ENTITY_KIND_USER_READER_WITH_KEY);
+    }
+
+    /// a keyed reader refuses, at creation, a keyless
+    /// TypeObject (it would announce WITH_KEY for a type with no key), and
+    /// accepts a keyed one.
+    #[test]
+    fn keyed_type_reader_refuses_a_keyless_type_object() {
+        let domain = unique_domain();
+        let p = test_participant("reader_keyed_keyless_to", domain.id());
+
+        let refused = p
+            .topic::<KeyedSample>("keyed_keyless_refused")
+            .expect("topic")
+            .reader()
+            .with_type_object_override(unkeyed_struct_type_object())
+            .build();
+        match refused {
+            Err(crate::dds::Error::InvalidState(message)) => {
+                assert!(message.contains("keyless TypeObject"), "message: {message}");
+            }
+            Err(other) => panic!("expected InvalidState, got {other:?}"),
+            Ok(_) => panic!("a keyed reader accepted a keyless TypeObject"),
+        }
+
+        let accepted = p
+            .topic::<KeyedSample>("keyed_keyed_accepted")
+            .expect("topic")
+            .reader()
+            .with_type_object_override(keyed_struct_type_object())
+            .build();
+        assert!(accepted.is_ok(), "a keyed TypeObject must be accepted");
     }
 
     #[test]

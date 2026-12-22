@@ -393,3 +393,236 @@ fn plain_collection_bounds_and_recursive_equivalence_kind() {
         .is_err());
     }
 }
+
+mod typesupport_handle {
+    use crate::core::types::ROS_HASH_SIZE;
+    use crate::xtypes::builder::{
+        rosidl_message_type_support_t, rosidl_type_hash_t,
+        rosidl_typesupport_introspection_c__MessageMembers, RosMessageMetadata, RosidlError,
+    };
+    use std::os::raw::c_void;
+    use std::ptr;
+
+    fn empty_members() -> Box<rosidl_typesupport_introspection_c__MessageMembers> {
+        Box::new(rosidl_typesupport_introspection_c__MessageMembers {
+            message_namespace_: c"test_pkg__msg".as_ptr().cast(),
+            message_name_: c"Pt".as_ptr().cast(),
+            member_count_: 0,
+            size_of_: 0,
+            members_: ptr::null(),
+            init_function: None,
+            fini_function: None,
+        })
+    }
+
+    #[test]
+    fn foreign_identifier_is_refused_before_data_is_read() {
+        // `data` is a dangling, non-null pointer. Reading it as MessageMembers would fault,
+        // so the refusal proves the identifier check runs before any read of `data`.
+        let ts = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_c".as_ptr().cast(),
+            data: std::ptr::NonNull::<c_void>::dangling().as_ptr(),
+            func: None,
+        };
+        match unsafe { RosMessageMetadata::from_type_support(&ts) } {
+            Err(RosidlError::UnsupportedTypeSupport { identifier }) => {
+                assert_eq!(identifier, "rosidl_typesupport_c");
+            }
+            other => panic!("expected the identifier to be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_identifier_is_refused_before_data_is_read() {
+        let ts = rosidl_message_type_support_t {
+            typesupport_identifier: ptr::null(),
+            data: std::ptr::NonNull::<c_void>::dangling().as_ptr(),
+            func: None,
+        };
+        match unsafe { RosMessageMetadata::from_type_support(&ts) } {
+            Err(RosidlError::UnsupportedTypeSupport { identifier }) => {
+                assert!(identifier.is_empty());
+            }
+            other => panic!("expected the missing identifier to be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cpp_introspection_handle_is_accepted_with_the_cpp_flavour() {
+        // Same member layout as the C handle; only the identifier differs.
+        let members = empty_members();
+        let cpp = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_introspection_cpp".as_ptr().cast(),
+            data: ptr::from_ref(members.as_ref()).cast(),
+            func: None,
+        };
+        let meta = unsafe { RosMessageMetadata::from_type_support(&cpp) }.expect("accepted");
+        assert_eq!(
+            meta.flavour,
+            crate::xtypes::builder::TypesupportFlavour::Cpp
+        );
+        assert_eq!(meta.fqn, "test_pkg::msg::dds_::Pt_");
+
+        let c = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
+            data: ptr::from_ref(members.as_ref()).cast(),
+            func: None,
+        };
+        let meta = unsafe { RosMessageMetadata::from_type_support(&c) }.expect("accepted");
+        assert_eq!(meta.flavour, crate::xtypes::builder::TypesupportFlavour::C);
+
+        // The outer rosidl_typesupport_cpp handle keeps a different object behind `data`.
+        let outer = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_cpp".as_ptr().cast(),
+            data: ptr::from_ref(members.as_ref()).cast(),
+            func: None,
+        };
+        assert!(matches!(
+            unsafe { RosMessageMetadata::from_type_support(&outer) },
+            Err(RosidlError::UnsupportedTypeSupport { .. })
+        ));
+    }
+
+    #[test]
+    fn three_field_handle_is_accepted_and_hash_comes_from_the_caller() {
+        // The mirror is exactly the three fields every distribution shares: the walker
+        // never reads a field past `func`.
+        assert_eq!(
+            std::mem::size_of::<rosidl_message_type_support_t>(),
+            3 * std::mem::size_of::<usize>()
+        );
+
+        let members = empty_members();
+        let ts = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
+            data: ptr::from_ref(members.as_ref()).cast(),
+            func: None,
+        };
+
+        let meta = unsafe { RosMessageMetadata::from_type_support(&ts) }.expect("accepted");
+        assert_eq!(meta.fqn, "test_pkg::msg::dds_::Pt_");
+        assert_eq!(meta.hash_version, 0);
+        assert_eq!(meta.hash_value, [0u8; ROS_HASH_SIZE]);
+
+        let hash = rosidl_type_hash_t {
+            version: 1,
+            value: [0x5a; ROS_HASH_SIZE],
+        };
+        let meta = unsafe { RosMessageMetadata::from_type_support_with_hash(&ts, Some(&hash)) }
+            .expect("accepted with hash");
+        assert_eq!(meta.hash_version, 1);
+        assert_eq!(meta.hash_value, [0x5a; ROS_HASH_SIZE]);
+    }
+
+    #[test]
+    fn type_name_is_in_dds_form_for_services_and_empty_namespaces() {
+        for (namespace, name, expected) in [
+            (
+                c"example_interfaces__srv",
+                c"AddTwoInts_Request",
+                "example_interfaces::srv::dds_::AddTwoInts_Request_",
+            ),
+            (
+                c"example_interfaces__srv",
+                c"AddTwoInts_Response",
+                "example_interfaces::srv::dds_::AddTwoInts_Response_",
+            ),
+            (c"std_msgs__msg", c"String", "std_msgs::msg::dds_::String_"),
+            (c"", c"Bare", "dds_::Bare_"),
+        ] {
+            let mut members = empty_members();
+            members.message_namespace_ = namespace.as_ptr().cast();
+            members.message_name_ = name.as_ptr().cast();
+            let ts = rosidl_message_type_support_t {
+                typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
+                data: ptr::from_ref(members.as_ref()).cast(),
+                func: None,
+            };
+            let meta = unsafe { RosMessageMetadata::from_type_support(&ts) }.expect("accepted");
+            assert_eq!(meta.fqn, expected);
+        }
+    }
+
+    #[test]
+    fn the_dds_type_name_changes_the_complete_hash_and_not_the_minimal_one() {
+        use crate::core::types::Distro;
+        use crate::xtypes::builder::TypeObjectBuilder;
+        use crate::xtypes::CompleteTypeObject;
+
+        // One int32 member: the introspection data of a real message has at least one.
+        let member = crate::xtypes::rosidl_typesupport_introspection_c__MessageMember {
+            name_: c"x".as_ptr().cast(),
+            type_id_: 13,
+            string_upper_bound_: 0,
+            members_: ptr::null(),
+            is_array_: false,
+            array_size_: 0,
+            is_upper_bound_: false,
+            offset_: 0,
+            default_value_: ptr::null(),
+            size_function: None,
+            get_const_function: None,
+            get_function: None,
+            fetch_function: None,
+            assign_function: None,
+            resize_function: None,
+        };
+        let mut members = empty_members();
+        members.member_count_ = 1;
+        members.size_of_ = 4;
+        members.members_ = ptr::from_ref(&member);
+        let ts = rosidl_message_type_support_t {
+            typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr().cast(),
+            data: ptr::from_ref(members.as_ref()).cast(),
+            func: None,
+        };
+
+        let metadata = unsafe { RosMessageMetadata::from_type_support(&ts) }.expect("accepted");
+        assert_eq!(metadata.fqn, "test_pkg::msg::dds_::Pt_");
+        let new_handle =
+            unsafe { TypeObjectBuilder::from_ros_metadata(Distro::Humble, metadata.clone()) }
+                .expect("built with the DDS form");
+        assert_eq!(new_handle.type_name(), Some("test_pkg::msg::dds_::Pt_"));
+
+        let new_complete = new_handle
+            .complete
+            .compute_equivalence_hash()
+            .expect("hash");
+        let new_minimal = new_handle.minimal.compute_equivalence_hash().expect("hash");
+
+        // Same object with only the detail type name put back to the previous form.
+        let mut old_object = new_handle.complete.clone();
+        match &mut old_object {
+            CompleteTypeObject::Struct(ty) => {
+                ty.header.detail.type_name = "test_pkg::msg::Pt".to_string();
+            }
+            other => panic!("expected a struct, got {other:?}"),
+        }
+        let old_complete = old_object.compute_equivalence_hash().expect("hash");
+
+        // The same type built end to end with the previous name.
+        let mut old_metadata = metadata;
+        old_metadata.fqn = "test_pkg::msg::Pt".to_string();
+        let old_handle =
+            unsafe { TypeObjectBuilder::from_ros_metadata(Distro::Humble, old_metadata) }
+                .expect("built with the previous form");
+        let old_minimal = old_handle.minimal.compute_equivalence_hash().expect("hash");
+
+        assert_ne!(
+            new_complete, old_complete,
+            "the DDS type name must change the complete hash"
+        );
+        assert_eq!(
+            new_minimal, old_minimal,
+            "the DDS type name must not change the minimal hash"
+        );
+        assert_eq!(
+            old_handle
+                .complete
+                .compute_equivalence_hash()
+                .expect("hash"),
+            old_complete,
+            "rebuilding from the metadata must give the edited copy's complete hash"
+        );
+    }
+}

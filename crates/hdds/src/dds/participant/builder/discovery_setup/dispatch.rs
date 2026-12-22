@@ -3225,7 +3225,7 @@ mod verify_dispatch_attack_tests {
     /// wrong approach) and re-parse THAT -- delivers TWO
     /// messages here, both marked protected, the clear one included.
     #[test]
-    fn review_finding_1_only_the_decoded_envelopes_own_bytes_are_marked_protected() {
+    fn only_the_decoded_envelopes_own_bytes_are_marked_protected() {
         use crate::core::discovery::multicast::ControlMessage;
         use crate::core::rtps_constants::{
             HDDS_VENDOR_ID, RTPS_ENTITYID_SEDP_PUBLICATIONS_SECURE_READER,
